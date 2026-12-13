@@ -10,12 +10,21 @@ import (
 	"time"
 
 	"osiServ/internal/config"
+	"osiServ/internal/gossip"
 )
 
-func Run(ctx context.Context, c config.Config, log *slog.Logger) error {
+func Run(ctx context.Context, c config.Config, log *slog.Logger) (result error) {
 	ln, err := net.Listen("tcp", c.Admin.Listen)
 	if err != nil {
 		return err
+	}
+	if c.Gossip != nil {
+		cluster, err := gossip.Start(ctx, c.Node.ID, *c.Gossip, log)
+		if err != nil {
+			_ = ln.Close()
+			return err
+		}
+		defer func() { result = errors.Join(result, cluster.Close()) }()
 	}
 	if c.Proxy != nil {
 		return runProxy(ctx, ln, c, log)

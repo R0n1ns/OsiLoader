@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/pem"
 	"io"
 	"log/slog"
@@ -19,6 +20,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	"golang.org/x/crypto/bcrypt"
 	"osiServ/internal/config"
+	"osiServ/internal/gossip"
 )
 
 func address(t *testing.T) string {
@@ -72,6 +74,7 @@ func TestProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := c.Proxy
+	c.Gossip = &gossip.Config{Bind: "127.0.0.1:0", SecretFile: write("gossip", []byte(base64.StdEncoding.EncodeToString(make([]byte, 32))))}
 	p.Storage = filepath.Join(root, "data")
 	p.CertFile = write("cert", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: pair.Certificate[0]}))
 	p.KeyFile = write("key", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}))

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+	"osiServ/internal/gossip"
 )
 
 type Registry struct {
@@ -31,8 +32,9 @@ type Proxy struct {
 }
 
 type Config struct {
-	Proxy *Proxy `yaml:"proxy"`
-	Node  struct {
+	Gossip *gossip.Config `yaml:"gossip"`
+	Proxy  *Proxy         `yaml:"proxy"`
+	Node   struct {
 		ID string `yaml:"id"`
 	} `yaml:"node"`
 	Admin struct {

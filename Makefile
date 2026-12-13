@@ -23,6 +23,10 @@ verify: fmt-check vet lint build test test-race test-cover
 test-integration:
 	go test -race -count=1 -tags integration ./internal/registry
 
+.PHONY: test-cluster
+test-cluster:
+	go test -race -count=1 -v ./internal/gossip
+
 .PHONY: test-e2e
 test-e2e:
 	go build -o .work/hello ./tests/e2e/hello
