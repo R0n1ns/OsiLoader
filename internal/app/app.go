@@ -18,8 +18,9 @@ func Run(ctx context.Context, c config.Config, log *slog.Logger) (result error) 
 	if err != nil {
 		return err
 	}
+	var cluster *gossip.Cluster
 	if c.Gossip != nil {
-		cluster, err := gossip.Start(ctx, c.Node.ID, *c.Gossip, log)
+		cluster, err = gossip.Start(ctx, c.Node.ID, *c.Gossip, log)
 		if err != nil {
 			_ = ln.Close()
 			return err
@@ -27,7 +28,7 @@ func Run(ctx context.Context, c config.Config, log *slog.Logger) (result error) 
 		defer func() { result = errors.Join(result, cluster.Close()) }()
 	}
 	if c.Proxy != nil {
-		return runProxy(ctx, ln, c, log)
+		return runProxy(ctx, ln, c, log, cluster)
 	}
 	return serve(ctx, ln, c.ShutdownTimeout, log.With("node", c.Node.ID))
 }

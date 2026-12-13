@@ -3,8 +3,10 @@ package gossip
 import (
 	"bytes"
 	"encoding/base64"
+	"github.com/opencontainers/go-digest"
 	"log/slog"
 	"os"
+	"osiServ/internal/storage/metadata"
 	"path/filepath"
 	"testing"
 	"time"
@@ -68,6 +70,41 @@ func TestMembership(t *testing.T) {
 	b := create("b", secret, seed)
 	c := create("c", secret, seed)
 	await(t, 3, a, b, c)
+	db, err := metadata.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	idx := a.Advertise(db)
+	if err := idx.Reconcile(map[digest.Digest]int64{}); err != nil {
+		t.Fatal(err)
+	}
+	blob := digest.FromString("layer")
+	wait := func(want int) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+			if len(b.Index().Owners(blob)) == want && len(c.Index().Owners(blob)) == want {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatal("availability did not converge", want)
+	}
+	if err := idx.Record(blob, 5); err != nil {
+		t.Fatal(err)
+	}
+	wait(1)
+	if a.Snapshot().Blobs[blob] != 5 {
+		t.Fatal("missing local size")
+	}
+	if err := idx.Forget(blob); err != nil {
+		t.Fatal(err)
+	}
+	wait(0)
 	d := create("d", secret, seed)
 	await(t, 4, a, b, c, d)
 	foreign := create("foreign", key(t, 2))

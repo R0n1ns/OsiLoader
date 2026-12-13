@@ -40,6 +40,7 @@ type Cluster struct {
 // Copy values during callbacks. memberlist owns the node pointers and can
 // change their addresses when a process rejoins with the same name.
 type membership struct {
+	inventory *inventory
 	mu        sync.RWMutex
 	addresses map[string]string
 }
@@ -49,11 +50,15 @@ func (m *membership) NotifyUpdate(n *memberlist.Node) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.addresses[n.Name] = n.Address()
+	if n.Name != m.inventory.local.Node && len(n.Meta) > 0 {
+		m.inventory.index.Join(n.Name, string(n.Meta))
+	}
 }
 func (m *membership) NotifyLeave(n *memberlist.Node) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.addresses, n.Name)
+	m.inventory.index.Leave(n.Name)
 }
 
 func Start(ctx context.Context, id string, c Config, log *slog.Logger) (*Cluster, error) {
@@ -125,7 +130,9 @@ func dualPort(host string) (int, error) {
 }
 
 func start(parent context.Context, cfg *memberlist.Config, seeds []string, interval time.Duration, log *slog.Logger) (*Cluster, error) {
-	live := &membership{addresses: make(map[string]string)}
+	live := &membership{addresses: make(map[string]string), inventory: newInventory(cfg.Name)}
+	live.inventory.queue.NumNodes = func() int { live.mu.RLock(); defer live.mu.RUnlock(); return len(live.addresses) }
+	cfg.Delegate = live.inventory
 	cfg.Events = live
 	list, err := memberlist.Create(cfg)
 	if err != nil {

@@ -15,6 +15,7 @@ import (
 	"osiServ/internal/auth"
 	"osiServ/internal/config"
 	"osiServ/internal/download"
+	"osiServ/internal/gossip"
 	"osiServ/internal/registry"
 	"osiServ/internal/storage/cas"
 	"osiServ/internal/storage/metadata"
@@ -46,7 +47,7 @@ func sources(cfg map[string]config.Registry) (*registry.Client, error) {
 	return registry.New(sources)
 }
 
-func runProxy(ctx context.Context, admin net.Listener, c config.Config, log *slog.Logger) (err error) {
+func runProxy(ctx context.Context, admin net.Listener, c config.Config, log *slog.Logger, cluster *gossip.Cluster) (err error) {
 	defer func() { _ = admin.Close() }()
 	p := c.Proxy
 	cfg, err := auth.ServerTLS(p.CertFile, p.KeyFile)
@@ -67,7 +68,11 @@ func runProxy(ctx context.Context, admin net.Listener, c config.Config, log *slo
 		return err
 	}
 	defer func() { err = errors.Join(err, index.Close()) }()
-	store, err := cas.Open(p.Storage, index)
+	var inventory cas.Index = index
+	if cluster != nil {
+		inventory = cluster.Advertise(index)
+	}
+	store, err := cas.Open(p.Storage, inventory)
 	if err != nil {
 		return err
 	}
