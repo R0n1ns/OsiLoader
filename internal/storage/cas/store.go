@@ -29,7 +29,7 @@ type Index interface {
 type Store struct {
 	root  string
 	index Index
-	mu    sync.Mutex
+	mu    sync.RWMutex
 }
 
 func Open(root string, index Index) (*Store, error) {
@@ -104,6 +104,10 @@ func (s *Store) Read(d digest.Digest) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
+	// On Windows a concurrent open can fail while rename is publishing p.
+	// Protect only the handle acquisition, never the body transfer.
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return os.Open(p)
 }
 

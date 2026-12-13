@@ -4,6 +4,7 @@ admin:
   listen: "127.0.0.1:9090"
 shutdown_timeout: 10s
 proxy:
+  max_concurrent: 8
   listen: "127.0.0.1:5000"
   cert_file: certs/server.crt
   key_file: certs/server.key

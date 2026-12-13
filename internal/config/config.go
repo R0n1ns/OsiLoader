@@ -20,13 +20,14 @@ type Registry struct {
 }
 
 type Proxy struct {
-	Listen     string              `yaml:"listen"`
-	CertFile   string              `yaml:"cert_file"`
-	KeyFile    string              `yaml:"key_file"`
-	UsersFile  string              `yaml:"users_file"`
-	ACLFile    string              `yaml:"acl_file"`
-	Storage    string              `yaml:"storage"`
-	Registries map[string]Registry `yaml:"registries"`
+	MaxConcurrent int                 `yaml:"max_concurrent"`
+	Listen        string              `yaml:"listen"`
+	CertFile      string              `yaml:"cert_file"`
+	KeyFile       string              `yaml:"key_file"`
+	UsersFile     string              `yaml:"users_file"`
+	ACLFile       string              `yaml:"acl_file"`
+	Storage       string              `yaml:"storage"`
+	Registries    map[string]Registry `yaml:"registries"`
 }
 
 type Config struct {
@@ -63,6 +64,9 @@ func Load(path string) (Config, error) {
 		return c, fmt.Errorf("admin.listen requires IP and nonzero port")
 	}
 	if p := c.Proxy; p != nil {
+		if p.MaxConcurrent < 0 {
+			return c, fmt.Errorf("negative download limit")
+		}
 		addr, err := netip.ParseAddrPort(p.Listen)
 		if err != nil || addr.Port() == 0 || p.CertFile == "" || p.KeyFile == "" || p.UsersFile == "" || p.ACLFile == "" || p.Storage == "" || len(p.Registries) == 0 {
 			return c, fmt.Errorf("incomplete proxy configuration")

@@ -9,12 +9,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/opencontainers/go-digest"
 	"golang.org/x/crypto/bcrypt"
 	"osiServ/internal/auth"
 	"osiServ/internal/domain"
+	"osiServ/internal/download"
 	upstream "osiServ/internal/registry"
 	"osiServ/internal/storage/cas"
 	"osiServ/internal/storage/metadata"
@@ -79,7 +82,9 @@ func TestRegistry(t *testing.T) {
 	}
 	src := &fake{data: "abcdef"}
 	d := digest.FromString(src.data)
-	h := Handler{a, src, store}
+	manager := download.New(2)
+	defer manager.Close()
+	h := Handler{a, src, store, manager}
 	call := func(method, path, rg string, status int) *httptest.ResponseRecorder {
 		t.Helper()
 		r := httptest.NewRequest(method, "https://localhost"+path, nil)
@@ -118,6 +123,30 @@ func TestRegistry(t *testing.T) {
 	if src.gets != 1 {
 		t.Fatal("duplicate download")
 	}
+	t.Run("concurrent cold miss", func(t *testing.T) {
+		if err := store.Delete(d); err != nil {
+			t.Fatal(err)
+		}
+		probe := &countingSource{fake: src}
+		handler := h
+		handler.Source = probe
+		var wg sync.WaitGroup
+		for range 100 {
+			wg.Go(func() {
+				r := httptest.NewRequest("GET", "https://localhost"+path, nil)
+				r.SetBasicAuth("dev", "test")
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, r)
+				if w.Code != 200 || w.Body.String() != src.data {
+					t.Error(w.Code, w.Body.String())
+				}
+			})
+		}
+		wg.Wait()
+		if probe.downloads.Load() != 1 || probe.checks.Load() != 100 {
+			t.Fatal(probe.downloads.Load(), probe.checks.Load())
+		}
+	})
 	m := "/v2/corp/team/app/manifests/"
 	for _, size := range []int{1, 2} {
 		src.manifest = fmt.Sprintf(`{"schemaVersion":2,"config":{"digest":"%s","size":%d,"mediaType":"application/json"},"layers":[]}`, d, size)
@@ -141,4 +170,20 @@ func TestRegistry(t *testing.T) {
 		call("GET", path, "", want)
 		call("GET", m+"latest", "", want)
 	}
+}
+
+type countingSource struct {
+	*fake
+	downloads, checks atomic.Int32
+}
+
+func (s *countingSource) Blob(_ context.Context, _ domain.Repository, _ digest.Digest, head bool) (*http.Response, error) {
+	data := ""
+	if head {
+		s.checks.Add(1)
+	} else {
+		s.downloads.Add(1)
+		data = s.data
+	}
+	return &http.Response{StatusCode: 200, ContentLength: int64(len(s.data)), Body: io.NopCloser(strings.NewReader(data))}, nil
 }

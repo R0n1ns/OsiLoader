@@ -14,6 +14,7 @@ import (
 	api "osiServ/internal/api/registry"
 	"osiServ/internal/auth"
 	"osiServ/internal/config"
+	"osiServ/internal/download"
 	"osiServ/internal/registry"
 	"osiServ/internal/storage/cas"
 	"osiServ/internal/storage/metadata"
@@ -74,7 +75,9 @@ func runProxy(ctx context.Context, admin net.Listener, c config.Config, log *slo
 	if err != nil {
 		return err
 	}
-	srv := &http.Server{Handler: api.Handler{Access: users, Source: client, Store: store},
+	downloads := download.New(p.MaxConcurrent)
+	defer downloads.Close()
+	srv := &http.Server{Handler: api.Handler{Access: users, Source: client, Store: store, Downloads: downloads},
 		ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32768}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

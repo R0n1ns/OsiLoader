@@ -17,6 +17,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	"osiServ/internal/auth"
 	"osiServ/internal/domain"
+	"osiServ/internal/download"
 	upstream "osiServ/internal/registry"
 	"osiServ/internal/storage/cas"
 )
@@ -27,9 +28,10 @@ type Source interface {
 }
 
 type Handler struct {
-	Access *auth.Access
-	Source Source
-	Store  *cas.Store
+	Access    *auth.Access
+	Source    Source
+	Store     *cas.Store
+	Downloads *download.Manager
 }
 
 func fail(w http.ResponseWriter, status int, code string) {
@@ -169,15 +171,11 @@ func (h Handler) blob(w http.ResponseWriter, r *http.Request, user string, repo 
 	}
 	file, err := h.Store.Read(d)
 	if errors.Is(err, os.ErrNotExist) {
-		resp, fetchErr := h.Source.Blob(r.Context(), repo, d, false)
-		if fetchErr != nil {
-			upstreamError(w, fetchErr, "BLOB_UNKNOWN")
-			return
-		}
-		err = h.Store.Put(r.Context(), d, size, resp.Body)
-		_ = resp.Body.Close()
+		err = h.Downloads.Do(r.Context(), d, func(ctx context.Context) error {
+			return h.fetch(ctx, repo, d, size)
+		})
 		if err != nil {
-			fail(w, 502, "BLOB_UNKNOWN")
+			upstreamError(w, err, "BLOB_UNKNOWN")
 			return
 		}
 		file, err = h.Store.Read(d)
@@ -190,4 +188,30 @@ func (h Handler) blob(w http.ResponseWriter, r *http.Request, user string, repo 
 	w.Header().Set("Docker-Content-Digest", d.String())
 	w.Header().Set("Content-Type", "application/octet-stream")
 	http.ServeContent(w, r, "", time.Time{}, file)
+}
+
+func (h Handler) fetch(ctx context.Context, repo domain.Repository, d digest.Digest, size int64) error {
+	// Another request can populate CAS between the first miss and our turn.
+	if f, err := h.Store.Read(d); err == nil {
+		return f.Close()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for attempt := 0; ; attempt++ {
+		resp, err := h.Source.Blob(ctx, repo, d, false)
+		if err == nil {
+			err = h.Store.Put(ctx, d, size, resp.Body)
+			_ = resp.Body.Close()
+		}
+		var status upstream.StatusError
+		retry := errors.Is(err, upstream.ErrUpstream) || errors.Is(err, io.ErrUnexpectedEOF) || (errors.As(err, &status) && status >= 500)
+		if !retry || attempt == 2 {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After((100 * time.Millisecond) << attempt):
+		}
+	}
 }

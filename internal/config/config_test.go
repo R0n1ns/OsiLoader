@@ -25,3 +25,19 @@ func TestLoad(t *testing.T) {
 		}
 	}
 }
+
+func TestProxyLimit(t *testing.T) {
+	c, err := Load("../../configs/proxy.example.yaml")
+	if err != nil || c.Proxy == nil || c.Proxy.MaxConcurrent != 8 {
+		t.Fatal(err)
+	}
+	for _, input := range []string{"max_concurrent: -1", "max_concurrent: 1"} {
+		path := filepath.Join(t.TempDir(), "proxy.yaml")
+		if err := os.WriteFile(path, []byte("node: {id: test}\nadmin: {listen: '127.0.0.1:9090'}\nshutdown_timeout: 2s\nproxy: {"+input+"}"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(path); err == nil {
+			t.Fatal("invalid configuration accepted")
+		}
+	}
+}
