@@ -10,6 +10,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 	"osiServ/internal/gossip"
+	"osiServ/internal/peer"
 )
 
 type Registry struct {
@@ -32,6 +33,7 @@ type Proxy struct {
 }
 
 type Config struct {
+	Peer   *peer.Config   `yaml:"peer"`
 	Gossip *gossip.Config `yaml:"gossip"`
 	Proxy  *Proxy         `yaml:"proxy"`
 	Node   struct {
@@ -64,6 +66,9 @@ func Load(path string) (Config, error) {
 	addr, err := netip.ParseAddrPort(c.Admin.Listen)
 	if err != nil || addr.Port() == 0 {
 		return c, fmt.Errorf("admin.listen requires IP and nonzero port")
+	}
+	if c.Peer != nil && (c.Proxy == nil || c.Gossip == nil) {
+		return c, fmt.Errorf("peer requires proxy and gossip")
 	}
 	if p := c.Proxy; p != nil {
 		if p.MaxConcurrent < 0 {

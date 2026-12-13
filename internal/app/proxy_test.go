@@ -21,6 +21,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 	"osiServ/internal/config"
 	"osiServ/internal/gossip"
+	"osiServ/internal/peer"
 )
 
 func address(t *testing.T) string {
@@ -78,6 +79,8 @@ func TestProxy(t *testing.T) {
 	p.Storage = filepath.Join(root, "data")
 	p.CertFile = write("cert", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: pair.Certificate[0]}))
 	p.KeyFile = write("key", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}))
+	c.Node.ID = "example.com"
+	c.Peer = &peer.Config{Listen: "127.0.0.1:0", CertFile: p.CertFile, KeyFile: p.KeyFile, CAFile: p.CertFile}
 	hash, err := bcrypt.GenerateFromPassword([]byte("local"), bcrypt.MinCost)
 	if err != nil {
 		t.Fatal(err)

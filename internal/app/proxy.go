@@ -16,6 +16,7 @@ import (
 	"osiServ/internal/config"
 	"osiServ/internal/download"
 	"osiServ/internal/gossip"
+	"osiServ/internal/peer"
 	"osiServ/internal/registry"
 	"osiServ/internal/storage/cas"
 	"osiServ/internal/storage/metadata"
@@ -82,10 +83,28 @@ func runProxy(ctx context.Context, admin net.Listener, c config.Config, log *slo
 	}
 	downloads := download.New(p.MaxConcurrent)
 	defer downloads.Close()
-	srv := &http.Server{Handler: api.Handler{Access: users, Source: client, Store: store, Downloads: downloads},
-		ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32768}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if c.Peer != nil {
+		node, e := peer.New(c.Node.ID, *c.Peer, cluster, store)
+		if e != nil {
+			_ = ln.Close()
+			return e
+		}
+		served := make(chan error, 1)
+		synced := make(chan struct{})
+		go func() { served <- node.Serve(); cancel() }()
+		go func() { defer close(synced); node.Sync(ctx, 30*time.Second) }()
+		defer func() {
+			cancel()
+			<-synced
+			stop, release := context.WithTimeout(context.Background(), c.ShutdownTimeout)
+			defer release()
+			err = errors.Join(err, node.Shutdown(stop), <-served)
+		}()
+	}
+	srv := &http.Server{Handler: api.Handler{Access: users, Source: client, Store: store, Downloads: downloads},
+		ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32768}
 	done := make(chan error, 1)
 	go func() {
 		err := srv.Serve(ln)

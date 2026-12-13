@@ -25,7 +25,7 @@ test-integration:
 
 .PHONY: test-cluster
 test-cluster:
-	go test -race -count=1 -v ./internal/gossip ./internal/discovery
+	go test -race -count=1 -v ./internal/gossip ./internal/discovery ./internal/peer
 
 .PHONY: test-e2e
 test-e2e:
