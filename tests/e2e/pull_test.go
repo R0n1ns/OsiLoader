@@ -1,0 +1,187 @@
+//go:build e2e && linux
+
+package e2e
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/opencontainers/go-digest"
+	"golang.org/x/crypto/bcrypt"
+	"osiServ/internal/app"
+	"osiServ/internal/config"
+	"osiServ/internal/domain"
+)
+
+func image(t *testing.T, data []byte) (map[string][]byte, []byte) {
+	t.Helper()
+	var layer, packed bytes.Buffer
+	tw := tar.NewWriter(&layer)
+	if err := tw.WriteHeader(&tar.Header{Name: "hello", Mode: 0755, Size: int64(len(data))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	gz := gzip.NewWriter(&packed)
+	if _, err := gz.Write(layer.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := []byte(fmt.Sprintf(`{"architecture":"%s","os":"linux","config":{"Cmd":["/hello"]},"rootfs":{"type":"layers","diff_ids":["%s"]},"history":[{"created_by":"osiServ test"}]}`, runtime.GOARCH, digest.FromBytes(layer.Bytes())))
+	conf, blob := digest.FromBytes(cfg).String(), digest.FromBytes(packed.Bytes()).String()
+	manifest := fmt.Sprintf(`{"schemaVersion":2,"mediaType":"%s","config":{"mediaType":"application/vnd.docker.container.image.v1+json","size":%d,"digest":"%s"},"layers":[{"mediaType":"application/vnd.docker.image.rootfs.diff.tar.gzip","size":%d,"digest":"%s"}]}`, domain.DockerManifest, len(cfg), conf, packed.Len(), blob)
+	return map[string][]byte{conf: cfg, blob: packed.Bytes()}, []byte(manifest)
+}
+
+func TestEnginePull(t *testing.T) {
+	engine := os.Getenv("OSISERV_ENGINE")
+	if engine != "docker" && engine != "podman" {
+		t.Fatal("set OSISERV_ENGINE to docker or podman")
+	}
+	binary, err := os.ReadFile(os.Getenv("OSISERV_HELLO"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	objects, manifest := image(t, binary)
+	var gets atomic.Int64
+	fixture := func(private bool) *httptest.Server {
+		return httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			user, pass, ok := r.BasicAuth()
+			if private && (!ok || user != "robot" || pass != "service") {
+				w.Header().Set("WWW-Authenticate", `Basic realm="private"`)
+				w.WriteHeader(401)
+				return
+			}
+			if !private && ok {
+				t.Error("unexpected public credentials")
+			}
+			if strings.Contains(r.URL.Path, "/manifests/") {
+				w.Header().Set("Content-Type", domain.DockerManifest)
+				w.Header().Set("Docker-Content-Digest", digest.FromBytes(manifest).String())
+				_, _ = w.Write(manifest)
+				return
+			}
+			d := filepath.Base(r.URL.Path)
+			b, ok := objects[d]
+			if !ok {
+				w.WriteHeader(404)
+				return
+			}
+			w.Header().Set("Docker-Content-Digest", d)
+			w.Header().Set("Content-Length", fmt.Sprint(len(b)))
+			if r.Method == "GET" {
+				gets.Add(1)
+				_, _ = w.Write(b)
+			}
+		}))
+	}
+	public, private := fixture(false), fixture(true)
+	defer public.Close()
+	defer private.Close()
+	root := t.TempDir()
+	write := func(name string, b []byte) string {
+		path := filepath.Join(root, name)
+		if err := os.WriteFile(path, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	ca := write("fixture.crt", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: public.Certificate().Raw}))
+	hash, err := bcrypt.GenerateFromPassword([]byte("test-only"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := func() string {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := l.Addr().String()
+		if err = l.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	var c config.Config
+	c.Admin.Listen = addr()
+	c.ShutdownTimeout = 5 * time.Second
+	host := addr()
+	certs := os.Getenv("OSISERV_CERTS")
+	c.Proxy = &config.Proxy{Listen: host, Storage: filepath.Join(root, "data"), CertFile: filepath.Join(certs, "server.crt"), KeyFile: filepath.Join(certs, "server.key"), UsersFile: write("users", append([]byte("tester:"), hash...)), ACLFile: write("acl", []byte("users: {tester: {pull: ['hub/team/*','corp/team/*']}}")), Registries: map[string]config.Registry{
+		"hub":  {Endpoint: public.URL, CAFile: ca},
+		"corp": {Endpoint: private.URL, CAFile: ca, CredentialsFile: write("service", []byte(`{"username":"robot","password":"service"}`))},
+	}}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- app.Run(ctx, c, slog.Default()) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	for i := 0; i < 100; i++ {
+		r, e := http.Get("http://" + c.Admin.Listen + "/readyz")
+		if e == nil {
+			_ = r.Body.Close()
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, engine, args...)
+		cmd.Env = append(os.Environ(), "DOCKER_CONFIG="+root, "REGISTRY_AUTH_FILE="+filepath.Join(root, "auth.json"))
+		if args[0] == "login" {
+			cmd.Stdin = strings.NewReader("test-only\n")
+		}
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("%v: %s %s %v", args, stderr.String(), out, err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	run("login", "-u", "tester", "--password-stdin", host)
+	for _, alias := range []string{"hub", "corp"} {
+		name := host + "/" + alias + "/team/demo:v1"
+		run("pull", name)
+		digests := run("image", "inspect", "--format", "{{json .RepoDigests}}", name)
+		var refs []string
+		if json.Unmarshal([]byte(digests), &refs) != nil || !strings.Contains(digests, digest.FromBytes(manifest).String()) {
+			t.Fatal(digests)
+		}
+		if out := run("run", "--rm", "--network=none", name); out != "osiServ pull successful" {
+			t.Fatal(out)
+		}
+		run("image", "rm", name)
+		t.Log(alias, digests, gets.Load())
+	}
+	if gets.Load() != 2 {
+		t.Fatal("expected one layer and one configuration download", gets.Load())
+	}
+}

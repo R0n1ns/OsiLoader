@@ -17,6 +17,9 @@ func Run(ctx context.Context, c config.Config, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	if c.Proxy != nil {
+		return runProxy(ctx, ln, c, log)
+	}
 	return serve(ctx, ln, c.ShutdownTimeout, log.With("node", c.Node.ID))
 }
 

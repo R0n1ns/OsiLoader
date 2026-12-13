@@ -1,0 +1,21 @@
+node:
+  id: node-01
+admin:
+  listen: "127.0.0.1:9090"
+shutdown_timeout: 10s
+proxy:
+  listen: "127.0.0.1:5000"
+  cert_file: certs/server.crt
+  key_file: certs/server.key
+  users_file: secrets/users.htpasswd
+  acl_file: configs/acl.example.yaml
+  storage: data/node-01
+  registries:
+    hub:
+      endpoint: https://registry-1.docker.io
+      token_hosts: [auth.docker.io]
+      blob_hosts: [production.cloudflare.docker.com]
+    corp:
+      endpoint: https://registry.company.local
+      credentials_file: secrets/corp.json
+      ca_file: certs/corp-ca.crt

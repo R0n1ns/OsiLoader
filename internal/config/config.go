@@ -11,8 +11,27 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+type Registry struct {
+	Endpoint        string   `yaml:"endpoint"`
+	CredentialsFile string   `yaml:"credentials_file"`
+	CAFile          string   `yaml:"ca_file"`
+	TokenHosts      []string `yaml:"token_hosts"`
+	BlobHosts       []string `yaml:"blob_hosts"`
+}
+
+type Proxy struct {
+	Listen     string              `yaml:"listen"`
+	CertFile   string              `yaml:"cert_file"`
+	KeyFile    string              `yaml:"key_file"`
+	UsersFile  string              `yaml:"users_file"`
+	ACLFile    string              `yaml:"acl_file"`
+	Storage    string              `yaml:"storage"`
+	Registries map[string]Registry `yaml:"registries"`
+}
+
 type Config struct {
-	Node struct {
+	Proxy *Proxy `yaml:"proxy"`
+	Node  struct {
 		ID string `yaml:"id"`
 	} `yaml:"node"`
 	Admin struct {
@@ -42,6 +61,12 @@ func Load(path string) (Config, error) {
 	addr, err := netip.ParseAddrPort(c.Admin.Listen)
 	if err != nil || addr.Port() == 0 {
 		return c, fmt.Errorf("admin.listen requires IP and nonzero port")
+	}
+	if p := c.Proxy; p != nil {
+		addr, err := netip.ParseAddrPort(p.Listen)
+		if err != nil || addr.Port() == 0 || p.CertFile == "" || p.KeyFile == "" || p.UsersFile == "" || p.ACLFile == "" || p.Storage == "" || len(p.Registries) == 0 {
+			return c, fmt.Errorf("incomplete proxy configuration")
+		}
 	}
 	return c, nil
 }

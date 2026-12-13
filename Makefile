@@ -1,7 +1,7 @@
 GOLANGCI_LINT ?= golangci-lint
 .PHONY: fmt fmt-check vet lint build test test-race test-cover verify
 fmt:
-	gofmt -w cmd internal scripts
+	gofmt -w cmd internal scripts tests
 fmt-check:
 	go run ./scripts/checkfmt
 vet:
@@ -22,3 +22,9 @@ verify: fmt-check vet lint build test test-race test-cover
 .PHONY: test-integration
 test-integration:
 	go test -race -count=1 -tags integration ./internal/registry
+
+.PHONY: test-e2e
+test-e2e:
+	go build -o .work/hello ./tests/e2e/hello
+	OSISERV_HELLO="$(CURDIR)/.work/hello" OSISERV_ENGINE=docker go test -count=1 -tags=e2e -v ./tests/e2e
+	OSISERV_HELLO="$(CURDIR)/.work/hello" OSISERV_ENGINE=podman go test -count=1 -tags=e2e -v ./tests/e2e

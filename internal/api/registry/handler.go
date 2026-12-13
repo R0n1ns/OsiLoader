@@ -1,0 +1,193 @@
+// Package registry implements the pull subset of OCI Distribution.
+package registry
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/opencontainers/go-digest"
+	"osiServ/internal/auth"
+	"osiServ/internal/domain"
+	upstream "osiServ/internal/registry"
+	"osiServ/internal/storage/cas"
+)
+
+type Source interface {
+	auth.Source
+	Manifest(context.Context, domain.Reference, string, bool) (*http.Response, error)
+}
+
+type Handler struct {
+	Access *auth.Access
+	Source Source
+	Store  *cas.Store
+}
+
+func fail(w http.ResponseWriter, status int, code string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"errors": []map[string]string{{"code": code, "message": http.StatusText(status)}}})
+}
+
+func upstreamError(w http.ResponseWriter, err error, unknown string) {
+	switch {
+	case errors.Is(err, upstream.StatusError(404)):
+		fail(w, 404, unknown)
+	case errors.Is(err, auth.ErrDenied), errors.Is(err, upstream.StatusError(403)):
+		fail(w, 403, "DENIED")
+	case errors.Is(err, upstream.StatusError(429)):
+		fail(w, 429, "TOOMANYREQUESTS")
+	default:
+		fail(w, 502, "UNKNOWN")
+	}
+}
+
+func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Docker-Distribution-Api-Version", "registry/2.0")
+	user, ok := h.Access.Authenticate(r)
+	if !ok {
+		w.Header().Set("WWW-Authenticate", `Basic realm="osiServ"`)
+		fail(w, 401, "UNAUTHORIZED")
+		return
+	}
+	if r.Method != "GET" && r.Method != "HEAD" {
+		w.Header().Set("Allow", "GET, HEAD")
+		fail(w, 405, "UNSUPPORTED")
+		return
+	}
+	path, ok := strings.CutPrefix(r.URL.Path, "/v2/")
+	if !ok {
+		fail(w, 404, "NAME_UNKNOWN")
+		return
+	}
+	if path == "" {
+		w.WriteHeader(200)
+		return
+	}
+	last := strings.LastIndexByte(path, '/')
+	if last <= 0 || last == len(path)-1 {
+		fail(w, 404, "NAME_UNKNOWN")
+		return
+	}
+	sep := strings.LastIndexByte(path[:last], '/')
+	if sep <= 0 {
+		fail(w, 404, "NAME_UNKNOWN")
+		return
+	}
+	name, kind, value := path[:sep], path[sep+1:last], path[last+1:]
+	ref, err := domain.ParseReference(name)
+	if err != nil || ref.Alias+"/"+ref.Path != name {
+		fail(w, 400, "NAME_INVALID")
+		return
+	}
+	if !h.Access.Allowed(user, ref.Repository) {
+		fail(w, 403, "DENIED")
+		return
+	}
+	switch kind {
+	case "manifests":
+		delimiter := ":"
+		if strings.Contains(value, ":") {
+			delimiter = "@"
+		}
+		parsed, err := domain.ParseReference(name + delimiter + value)
+		if err != nil || parsed.Repository != ref.Repository || parsed.Tag != value && parsed.Digest.String() != value {
+			fail(w, 400, "MANIFEST_INVALID")
+			return
+		}
+		h.manifest(w, r, parsed)
+	case "blobs":
+		d, err := domain.ParseDigest(value)
+		if err != nil {
+			fail(w, 400, "DIGEST_INVALID")
+			return
+		}
+		h.blob(w, r, user, ref.Repository, d)
+	default:
+		fail(w, 404, "NAME_UNKNOWN")
+	}
+}
+
+func (h Handler) manifest(w http.ResponseWriter, r *http.Request, ref domain.Reference) {
+	// Resolve tags on every request. Hash the exact upstream representation,
+	// including on HEAD when the registry may omit the digest.
+	resp, err := h.Source.Manifest(r.Context(), ref, strings.Join(r.Header.Values("Accept"), ", "), false)
+	if err != nil {
+		upstreamError(w, err, "MANIFEST_UNKNOWN")
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	const limit = 8 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil || len(raw) > limit {
+		fail(w, 502, "MANIFEST_INVALID")
+		return
+	}
+	media, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	d := digest.FromBytes(raw)
+	expected := resp.Header.Get("Docker-Content-Digest")
+	if err != nil || ref.Digest != "" && ref.Digest != d || expected != "" && expected != d.String() {
+		fail(w, 502, "MANIFEST_INVALID")
+		return
+	}
+	if _, err = domain.Descriptors(media, raw); err != nil {
+		fail(w, 502, "MANIFEST_INVALID")
+		return
+	}
+	w.Header().Set("Docker-Content-Digest", d.String())
+	w.Header().Set("Content-Type", media)
+	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+	if r.Method == "GET" {
+		_, _ = io.Copy(w, bytes.NewReader(raw))
+	}
+}
+
+func (h Handler) blob(w http.ResponseWriter, r *http.Request, user string, repo domain.Repository, d digest.Digest) {
+	size, err := h.Access.CheckBlob(r.Context(), user, repo, d, h.Source)
+	if err != nil {
+		upstreamError(w, err, "BLOB_UNKNOWN")
+		return
+	}
+	if size < 0 {
+		fail(w, 502, "SIZE_INVALID")
+		return
+	}
+	if r.Method == "HEAD" {
+		w.Header().Set("Docker-Content-Digest", d.String())
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+		return
+	}
+	file, err := h.Store.Read(d)
+	if errors.Is(err, os.ErrNotExist) {
+		resp, fetchErr := h.Source.Blob(r.Context(), repo, d, false)
+		if fetchErr != nil {
+			upstreamError(w, fetchErr, "BLOB_UNKNOWN")
+			return
+		}
+		err = h.Store.Put(r.Context(), d, size, resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			fail(w, 502, "BLOB_UNKNOWN")
+			return
+		}
+		file, err = h.Store.Read(d)
+	}
+	if err != nil {
+		fail(w, 500, "UNKNOWN")
+		return
+	}
+	defer func() { _ = file.Close() }()
+	w.Header().Set("Docker-Content-Digest", d.String())
+	w.Header().Set("Content-Type", "application/octet-stream")
+	http.ServeContent(w, r, "", time.Time{}, file)
+}

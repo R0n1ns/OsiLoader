@@ -1,0 +1,99 @@
+package app
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"time"
+
+	api "osiServ/internal/api/registry"
+	"osiServ/internal/auth"
+	"osiServ/internal/config"
+	"osiServ/internal/registry"
+	"osiServ/internal/storage/cas"
+	"osiServ/internal/storage/metadata"
+)
+
+func sources(cfg map[string]config.Registry) (*registry.Client, error) {
+	sources := make(map[string]registry.Upstream)
+	for name, item := range cfg {
+		u := registry.Upstream{Endpoint: item.Endpoint, TokenHosts: item.TokenHosts, BlobHosts: item.BlobHosts}
+		if item.CredentialsFile != "" {
+			cred, err := auth.LoadCredentials(item.CredentialsFile)
+			if err != nil {
+				return nil, err
+			}
+			u.Username, u.Password = cred.Username, cred.Password
+		}
+		if item.CAFile != "" {
+			data, err := os.ReadFile(item.CAFile)
+			if err != nil {
+				return nil, err
+			}
+			u.Roots = x509.NewCertPool()
+			if !u.Roots.AppendCertsFromPEM(data) {
+				return nil, auth.ErrConfig
+			}
+		}
+		sources[name] = u
+	}
+	return registry.New(sources)
+}
+
+func runProxy(ctx context.Context, admin net.Listener, c config.Config, log *slog.Logger) (err error) {
+	defer func() { _ = admin.Close() }()
+	p := c.Proxy
+	cfg, err := auth.ServerTLS(p.CertFile, p.KeyFile)
+	if err != nil {
+		return err
+	}
+	users, err := auth.Load(p.UsersFile, p.ACLFile)
+	if err != nil {
+		return err
+	}
+	client, err := sources(p.Registries)
+	if err != nil {
+		return err
+	}
+	defer client.CloseIdleConnections()
+	index, err := metadata.Open(p.Storage)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, index.Close()) }()
+	store, err := cas.Open(p.Storage, index)
+	if err != nil {
+		return err
+	}
+	ln, err := tls.Listen("tcp", p.Listen, cfg)
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{Handler: api.Handler{Access: users, Source: client, Store: store},
+		ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32768}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		err := srv.Serve(ln)
+		cancel()
+		done <- err
+	}()
+	log.Info("registry listening", "address", ln.Addr().String())
+	adminErr := serve(ctx, admin, c.ShutdownTimeout, log.With("node", c.Node.ID))
+	shutdown, stop := context.WithTimeout(context.Background(), c.ShutdownTimeout)
+	defer stop()
+	err = srv.Shutdown(shutdown)
+	if err != nil {
+		err = errors.Join(err, srv.Close())
+	}
+	if result := <-done; !errors.Is(result, http.ErrServerClosed) {
+		err = errors.Join(err, result)
+	}
+	return errors.Join(err, adminErr)
+}

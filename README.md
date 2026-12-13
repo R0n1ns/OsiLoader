@@ -11,4 +11,4 @@
 - [План](docs/development-plan.md) и [текущее состояние](docs/progress.md)
 - [Проверки](docs/testing.md) и [правила разработки](AGENTS.md)
 
-Целевой сценарий после реализации прокси — войти через `docker login localhost:5000` и скачать `docker pull localhost:5000/corp/team/app:v1`. Для Podman используется тот же адрес.
+Для одноузлового прокси [подготовьте сертификаты, пароли и ACL](docs/configuration.md), адаптируйте `configs/proxy.example.yaml` и запустите `go run ./cmd/osiserv -config configs/proxy.example.yaml`. После настройки доверия к CA войдите через `docker login localhost:5000` и скачайте `docker pull localhost:5000/corp/team/app:v1`. Для Podman используется тот же адрес.
