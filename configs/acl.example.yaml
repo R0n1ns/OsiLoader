@@ -1,0 +1,8 @@
+users:
+  developer:
+    pull:
+      - hub/library/*
+      - corp/team/*
+  tester:
+    pull:
+      - corp/testing/*
