@@ -28,7 +28,7 @@ func TestLifecycle(t *testing.T) {
 		}
 		done := make(chan error, 1)
 		go func() { done <- serve(ctx, ln, time.Second, slog.Default()) }()
-		client := http.Client{Timeout: 3 * time.Second}
+		client := http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{}}
 		for path, want := range map[string]int{"/healthz": 200, "/readyz": 200, "/": 404} {
 			resp, err := client.Get("http://" + addr + path)
 			if err != nil {
@@ -41,6 +41,7 @@ func TestLifecycle(t *testing.T) {
 				t.Errorf("%s returned %d", path, resp.StatusCode)
 			}
 		}
+		client.CloseIdleConnections()
 		cancel()
 		select {
 		case err := <-done:

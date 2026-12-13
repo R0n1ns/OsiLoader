@@ -8,6 +8,20 @@ make verify объединяет fmt-check, vet, lint, build, test, test-race и
 
 Ноль ошибок сборки, статического анализа, тестов и race. Минимум 80% покрытия бизнес-логики и 90% для целостности и авторизации. Не учитывать entrypoint, сгенерированный код и вспомогательные тестовые утилиты. Для интеграций добавить make test-integration, для движков test-e2e, для нескольких узлов test-cluster, для производительности bench по мере появления соответствующих сценариев.
 
+## Хранилище в Docker
+
+В PowerShell из корня проекта подготовьте зависимости и запустите Linux-тесты. Команда использует временный контейнер с отдельным tmpfs на 1 MiB. Сеть во время теста отключена. Для первого запуска Docker должен иметь доступ к образу Go.
+
+```powershell
+go mod vendor -o .work/docker-vendor
+docker run --rm --network none --tmpfs /cas-test:size=1m -e OSISERV_TEST_TMPFS=1 `
+  -v "${PWD}/internal:/src/internal:ro" -v "${PWD}/go.mod:/src/go.mod:ro" `
+  -v "${PWD}/.work/docker-vendor:/src/vendor:ro" -w /src `
+  golang:1.27.0 go test -mod=vendor -race -v ./internal/storage/...
+```
+
+Убедитесь, что TestFullDisk прошёл без SKIP. При попытке записать 2 MiB ожидается ENOSPC, пустой tmp и отсутствие записи в индексе. TestRestartAfterRename воспроизводит состояние диска после публикации файла без соответствующей транзакции. TestAtomicSnapshot проверяет откат при невалидном снимке.
+
 ## Сравнение загрузок
 
 Один Linux-хост, Docker Compose, отдельные тома узлов. Отдельные тестовые Docker daemon и Podman root/runroot. Не очищать рабочие кеши пользователя. Для каждого повтора начинать с чистого хранилища движка. Зафиксировать версии, CPU, RAM, диск, TLS, digest, сжатые размеры, профиль сети и порядок запусков.
