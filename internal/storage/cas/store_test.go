@@ -173,6 +173,24 @@ func TestStore(t *testing.T) {
 	if len(index) != 1 || index[d] != 3 {
 		t.Fatal(index)
 	}
+	f, err := s.Read(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(t.Context(), d, 3, strings.NewReader("abc")); err != nil {
+		t.Error(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(f.Name())
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatal("duplicate put replaced a published file", err)
+	}
 	if err = s.Delete(d); err != nil || len(index) > 0 {
 		t.Fatal(index, err)
 	}
@@ -194,6 +212,31 @@ func TestStore(t *testing.T) {
 	}
 	if files, e := os.ReadDir(tmp); e != nil || len(files) != 0 {
 		t.Fatal(files, e)
+	}
+}
+
+type cancelAtEOF struct{ cancel context.CancelFunc }
+
+func (r cancelAtEOF) Read([]byte) (int, error) {
+	r.cancel()
+	return 0, io.EOF
+}
+
+func TestCancelBeforePublish(t *testing.T) {
+	idx := memoryIndex{}
+	s, err := Open(t.TempDir(), idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	d := digest.FromString("abc")
+	reader := io.MultiReader(strings.NewReader("abc"), cancelAtEOF{cancel})
+	if err := s.Put(ctx, d, 3, reader); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if _, err := s.Read(d); !errors.Is(err, os.ErrNotExist) || len(idx) != 0 {
+		t.Fatal(err, idx)
 	}
 }
 

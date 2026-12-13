@@ -22,6 +22,10 @@ docker run --rm --network none --tmpfs /cas-test:size=1m -e OSISERV_TEST_TMPFS=1
 
 Убедитесь, что TestFullDisk прошёл без SKIP. При попытке записать 2 MiB ожидается ENOSPC, пустой tmp и отсутствие записи в индексе. TestRestartAfterRename воспроизводит состояние диска после публикации файла без соответствующей транзакции. TestAtomicSnapshot проверяет откат при невалидном снимке.
 
+## Клиент registry
+
+`make test-integration` запускает registry:2 на случайном порту loopback и два локальных HTTPS-сервера перед ним. Один требует Basic Auth, второй открыт. Тест публикует временный config blob и манифест через API стенда, читает их клиентом с обоих адресов и останавливает контейнер. Bearer challenge, обновление отклонённого токена и перенаправления проверяются в unit-тестах. Для сравнения числа соединений используйте `go test ./internal/registry -bench BenchmarkReuse -benchtime=20x`.
+
 ## Сравнение загрузок
 
 Один Linux-хост, Docker Compose, отдельные тома узлов. Отдельные тестовые Docker daemon и Podman root/runroot. Не очищать рабочие кеши пользователя. Для каждого повтора начинать с чистого хранилища движка. Зафиксировать версии, CPU, RAM, диск, TLS, digest, сжатые размеры, профиль сети и порядок запусков.

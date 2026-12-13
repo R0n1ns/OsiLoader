@@ -18,3 +18,7 @@ test-cover:
 	go test -count=1 -cover ./internal/...
 verify: fmt-check vet lint build test test-race test-cover
 	go mod verify
+
+.PHONY: test-integration
+test-integration:
+	go test -race -count=1 -tags integration ./internal/registry

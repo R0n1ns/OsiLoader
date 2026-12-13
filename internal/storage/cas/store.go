@@ -169,6 +169,16 @@ func (s *Store) Put(ctx context.Context, d digest.Digest, size int64, src io.Rea
 	if err = os.MkdirAll(filepath.Dir(p), 0700); err != nil {
 		return err
 	}
+	// A concurrent writer may already have published this immutable blob.
+	// Replacing it can break readers on Windows. Repair only the index.
+	if info, statErr := os.Lstat(p); statErr == nil {
+		if !info.Mode().IsRegular() || info.Size() != n {
+			return ErrIntegrity
+		}
+		return s.index.Record(d, n)
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return statErr
+	}
 	if err = os.Rename(f.Name(), p); err != nil {
 		return fmt.Errorf("publish blob: %w", err)
 	}
