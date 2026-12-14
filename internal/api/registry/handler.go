@@ -28,6 +28,10 @@ type Source interface {
 }
 
 type Handler struct {
+	Proofs interface {
+		Proof(domain.Repository, string) ([]byte, error)
+		SaveProof(domain.Repository, string, []byte) error
+	}
 	Peers interface {
 		TryFetch(context.Context, digest.Digest, int64) bool
 	}
@@ -125,7 +129,19 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (h Handler) manifest(w http.ResponseWriter, r *http.Request, ref domain.Reference) {
 	// Resolve tags on every request. Hash the exact upstream representation,
 	// including on HEAD when the registry may omit the digest.
-	resp, err := h.Source.Manifest(r.Context(), ref, strings.Join(r.Header.Values("Accept"), ", "), false)
+	accept := strings.Join(r.Header.Values("Accept"), ", ")
+	resp, err := h.Source.Manifest(r.Context(), ref, accept, false)
+	cached := false
+	if err != nil && ref.Digest != "" {
+		if data := h.fallback(ref.Repository, "manifest/"+ref.Digest.String(), err); data != nil {
+			media, body, ok := bytes.Cut(data, []byte{0})
+			if ok && accepts(accept, string(media)) {
+				resp = &http.Response{Header: http.Header{"Content-Type": {string(media)}}, Body: io.NopCloser(bytes.NewReader(body))}
+				err = nil
+				cached = true
+			}
+		}
+	}
 	if err != nil {
 		upstreamError(w, err, "MANIFEST_UNKNOWN")
 		return
@@ -149,6 +165,12 @@ func (h Handler) manifest(w http.ResponseWriter, r *http.Request, ref domain.Ref
 		return
 	}
 	w.Header().Set("Docker-Content-Digest", d.String())
+	if !cached && h.Proofs != nil {
+		if err = h.Proofs.SaveProof(ref.Repository, "manifest/"+d.String(), append([]byte(media+"\x00"), raw...)); err != nil {
+			fail(w, 500, "UNKNOWN")
+			return
+		}
+	}
 	w.Header().Set("Content-Type", media)
 	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
 	if r.Method == "GET" {
@@ -158,6 +180,17 @@ func (h Handler) manifest(w http.ResponseWriter, r *http.Request, ref domain.Ref
 
 func (h Handler) blob(w http.ResponseWriter, r *http.Request, user string, repo domain.Repository, d digest.Digest) {
 	size, err := h.Access.CheckBlob(r.Context(), user, repo, d, h.Source)
+	key := "blob/" + d.String()
+	if err != nil {
+		if value := h.fallback(repo, key, err); value != nil {
+			size, err = strconv.ParseInt(string(value), 10, 64)
+		}
+	} else if size >= 0 && h.Proofs != nil {
+		if e := h.Proofs.SaveProof(repo, key, []byte(strconv.FormatInt(size, 10))); e != nil {
+			fail(w, 500, "UNKNOWN")
+			return
+		}
+	}
 	if err != nil {
 		upstreamError(w, err, "BLOB_UNKNOWN")
 		return

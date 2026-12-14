@@ -105,6 +105,8 @@ type StatusError int
 
 func (e StatusError) Error() string { return fmt.Sprintf("upstream HTTP %d", e) }
 
+var ErrOffline = fmt.Errorf("%w: network unavailable", ErrUpstream)
+
 var ErrUpstream = errors.New("upstream request failed")
 
 // Manifest returns a live response. The caller must close the body.
@@ -151,7 +153,12 @@ func (c *Client) request(ctx context.Context, repo domain.Repository, path, acce
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		// Transport errors can contain signed URLs.
+		// Transport errors can contain signed URLs. Never treat a policy
+		// rejection or a certificate failure as a network outage.
+		var op *net.OpError
+		if errors.As(err, &op) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, ErrOffline
+		}
 		return nil, ErrUpstream
 	}
 	if resp.StatusCode != http.StatusOK {

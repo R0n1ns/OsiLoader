@@ -14,6 +14,7 @@ import (
 
 type stats struct {
 	active  int
+	until   time.Time
 	latency time.Duration
 }
 
@@ -30,7 +31,7 @@ func (s *selector) reserve(candidates []string, skip string) string {
 	rand.Shuffle(len(candidates), func(i, j int) { candidates[i], candidates[j] = candidates[j], candidates[i] })
 	for _, id := range candidates {
 		p := s.peers[id]
-		if p == nil || id == skip || p.active >= 3 {
+		if p == nil || id == skip || p.active >= 3 || time.Now().Before(p.until) {
 			continue
 		}
 		if best == nil || p.active < best.active || p.active == best.active && p.latency < best.latency {
@@ -43,11 +44,14 @@ func (s *selector) reserve(candidates []string, skip string) string {
 	return name
 }
 
-func (s *selector) release(id string, elapsed time.Duration) {
+func (s *selector) release(id string, elapsed time.Duration, failed bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := s.peers[id]
 	p.active--
+	if failed {
+		p.until = time.Now().Add(30 * time.Second)
+	}
 	if elapsed <= 0 {
 		return
 	}
@@ -76,10 +80,10 @@ func (n *Node) TryFetch(ctx context.Context, d digest.Digest, size int64) bool {
 		trace := &httptrace.ClientTrace{GotFirstResponseByte: func() { first.Store(time.Since(start).Nanoseconds()) }}
 		err := n.Fetch(httptrace.WithClientTrace(ctx, trace), id, d, size)
 		if err == nil {
-			n.selector.release(id, time.Duration(first.Load()))
+			n.selector.release(id, time.Duration(first.Load()), false)
 			return true
 		}
-		n.selector.release(id, 0)
+		n.selector.release(id, 0, ctx.Err() == nil && !errors.Is(err, ErrMissing))
 		if errors.Is(err, ErrMissing) {
 			n.cluster.Index().Miss(id, d)
 		}

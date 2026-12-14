@@ -69,6 +69,13 @@ func runProxy(ctx context.Context, admin net.Listener, c config.Config, log *slo
 		return err
 	}
 	defer func() { err = errors.Join(err, index.Close()) }()
+	endpoints := make(map[string]string)
+	for alias, u := range p.Registries {
+		endpoints[alias] = u.Endpoint
+	}
+	if err = index.ConfigureProofs(endpoints); err != nil {
+		return err
+	}
 	var inventory cas.Index = index
 	if cluster != nil {
 		inventory = cluster.Advertise(index)
@@ -85,7 +92,7 @@ func runProxy(ctx context.Context, admin net.Listener, c config.Config, log *slo
 	defer downloads.Close()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	handler := api.Handler{Access: users, Source: client, Store: store, Downloads: downloads}
+	handler := api.Handler{Proofs: index, Access: users, Source: client, Store: store, Downloads: downloads}
 	if c.Peer != nil {
 		node, e := peer.New(c.Node.ID, *c.Peer, cluster, store)
 		if e != nil {

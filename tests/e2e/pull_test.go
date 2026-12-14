@@ -171,30 +171,43 @@ func TestEnginePull(t *testing.T) {
 			nodes = append(nodes, node)
 		}
 	}
-	for _, node := range nodes {
-		child, stop := context.WithCancel(ctx)
-		done := make(chan error, 1)
-		go func() { done <- app.Run(child, node, slog.Default()) }()
-		defer func() {
-			stop()
-			if err := <-done; err != nil {
-				t.Error(err)
+	start := func(nodes []config.Config) func() {
+		var stops []func()
+		stopAll := func() {
+			for i := len(stops) - 1; i >= 0; i-- {
+				stops[i]()
 			}
-		}()
-		for i := 0; ; i++ {
-			r, e := http.Get("http://" + node.Admin.Listen + "/readyz")
-			if e == nil {
-				_ = r.Body.Close()
-				if r.StatusCode == 200 {
-					break
-				}
-			}
-			if i >= 200 {
-				t.Fatal("not ready", node.Node.ID)
-			}
-			time.Sleep(50 * time.Millisecond)
+			stops = nil
 		}
+		t.Cleanup(stopAll)
+		for _, node := range nodes {
+			child, stop := context.WithCancel(ctx)
+			done := make(chan error, 1)
+			go func() { done <- app.Run(child, node, slog.Default()) }()
+			stops = append(stops, func() {
+				stop()
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			})
+			for i := 0; ; i++ {
+				r, e := http.Get("http://" + node.Admin.Listen + "/readyz")
+				if e == nil {
+					_ = r.Body.Close()
+					if r.StatusCode == 200 {
+						break
+					}
+				}
+				if i >= 200 {
+					t.Fatal("not ready", node.Node.ID)
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+		}
+		return stopAll
 	}
+	stopAll := start(nodes)
+	defer func() { stopAll() }()
 	run := func(args ...string) string {
 		t.Helper()
 		cmd := exec.CommandContext(ctx, engine, args...)
@@ -238,4 +251,22 @@ func TestEnginePull(t *testing.T) {
 			t.Fatal("expected one layer and one configuration download", gets.Load())
 		}
 	}
+	stopAll()
+	isolated := nodes[0]
+	isolated.Peer = nil
+	isolated.Gossip = nil
+	stopAll = start([]config.Config{isolated})
+	image := isolated.Proxy.Listen + "/corp/team/demo:v1"
+	run("pull", image)
+	run("image", "rm", image)
+	stopAll()
+	private.Close()
+	stopAll = start(nodes)
+	pinned := nodes[len(nodes)-1].Proxy.Listen + "/corp/team/demo@" + digest.FromBytes(manifest).String()
+	run("pull", pinned)
+	if out := run("run", "--rm", "--network=none", pinned); out != "osiServ pull successful" {
+		t.Fatal(out)
+	}
+	run("image", "rm", pinned)
+	t.Log("restart and offline digest pull", pinned)
 }

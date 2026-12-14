@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"github.com/opencontainers/go-digest"
@@ -16,7 +17,10 @@ import (
 
 const blobs = "blobs"
 
-type Index struct{ db *bolt.DB }
+type Index struct {
+	db             *bolt.DB
+	proofsDisabled atomic.Bool
+}
 
 func Open(root string) (*Index, error) {
 	if err := os.MkdirAll(root, 0700); err != nil {
@@ -33,7 +37,7 @@ func Open(root string) (*Index, error) {
 	if err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
-	return &Index{db}, nil
+	return &Index{db: db}, nil
 }
 
 func (i *Index) Close() error { return i.db.Close() }

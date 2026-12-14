@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 	"golang.org/x/crypto/bcrypt"
@@ -27,6 +28,7 @@ type fake struct {
 	data, manifest string
 	gets           int
 	status         int
+	headStatus     int
 }
 
 func (f *fake) Manifest(_ context.Context, _ domain.Reference, _ string, _ bool) (*http.Response, error) {
@@ -36,6 +38,9 @@ func (f *fake) Manifest(_ context.Context, _ domain.Reference, _ string, _ bool)
 	return &http.Response{Header: http.Header{"Content-Type": {domain.DockerManifest}}, Body: io.NopCloser(strings.NewReader(f.manifest))}, nil
 }
 func (f *fake) Blob(_ context.Context, repo domain.Repository, d digest.Digest, head bool) (*http.Response, error) {
+	if head && f.headStatus != 0 {
+		return nil, upstream.StatusError(f.headStatus)
+	}
 	if repo.Path != "team/app" {
 		return nil, upstream.StatusError(404)
 	}
@@ -84,7 +89,10 @@ func TestRegistry(t *testing.T) {
 	d := digest.FromString(src.data)
 	manager := download.New(2)
 	defer manager.Close()
-	h := Handler{Access: a, Source: src, Store: store, Downloads: manager}
+	if err = idx.ConfigureProofs(map[string]string{"corp": "test"}); err != nil {
+		t.Fatal(err)
+	}
+	h := Handler{Proofs: idx, Access: a, Source: src, Store: store, Downloads: manager}
 	call := func(method, path, rg string, status int) *httptest.ResponseRecorder {
 		t.Helper()
 		r := httptest.NewRequest(method, "https://localhost"+path, nil)
@@ -157,6 +165,23 @@ func TestRegistry(t *testing.T) {
 			t.Fatal("HEAD body")
 		}
 	}
+	immutable := m + digest.FromString(src.manifest).String()
+	src.status, src.headStatus = 503, 503
+	if w := call("GET", immutable, "", 200); w.Body.String() != src.manifest {
+		t.Fatal("offline bytes")
+	}
+	call("GET", m+"latest", "", 502)
+	call("GET", path, "", 200)
+	call("GET", strings.Replace(path, "team/app", "team/other", 1), "", 502)
+	call("GET", path, "anonymous", 401)
+	call("GET", strings.Replace(path, "team/app", "private/app", 1), "", 403)
+	src.status, src.headStatus = 403, 403
+	call("GET", immutable, "", 403)
+	call("GET", path, "", 403)
+	src.status, src.headStatus = 503, 503
+	call("GET", immutable, "", 502)
+	call("GET", path, "", 502)
+	src.status, src.headStatus = 0, 0
 	call("GET", m+d.String(), "", 502)
 	src.manifest = "{}"
 	call("GET", m+"latest", "", 502)
@@ -167,8 +192,25 @@ func TestRegistry(t *testing.T) {
 	call("GET", path, "", 502)
 	for status, want := range map[int]int{403: 403, 404: 404, 429: 429, 500: 502} {
 		src.status = status
+		before := src.gets
+		start := time.Now()
 		call("GET", path, "", want)
+		attempts := 1
+		if status == 500 {
+			attempts = 3
+		}
+		if src.gets-before != attempts || time.Since(start) > 5*time.Second {
+			t.Fatal("unbounded retry", status, src.gets-before)
+		}
 		call("GET", m+"latest", "", want)
+	}
+}
+
+func TestAccept(t *testing.T) {
+	for header, want := range map[string]bool{"*/*": true, "application/*": true, "application/json": false, "bad": false, "*/*," + domain.DockerManifest + ";q=0": false, domain.DockerManifest: true} {
+		if accepts(header, domain.DockerManifest) != want {
+			t.Error(header)
+		}
 	}
 }
 
