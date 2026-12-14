@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -28,6 +30,8 @@ import (
 	"osiServ/internal/app"
 	"osiServ/internal/config"
 	"osiServ/internal/domain"
+	"osiServ/internal/gossip"
+	"osiServ/internal/peer"
 )
 
 func image(t *testing.T, data []byte) (map[string][]byte, []byte) {
@@ -135,21 +139,61 @@ func TestEnginePull(t *testing.T) {
 		"corp": {Endpoint: private.URL, CAFile: ca, CredentialsFile: write("service", []byte(`{"username":"robot","password":"service"}`))},
 	}}
 	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan error, 1)
-	go func() { done <- app.Run(ctx, c, slog.Default()) }()
-	defer func() {
-		cancel()
-		if err := <-done; err != nil {
-			t.Error(err)
+	defer cancel()
+	nodes := []config.Config{c}
+	if dir := os.Getenv("OSISERV_PEER_CERTS"); dir != "" {
+		secret := make([]byte, 32)
+		_, _ = rand.Read(secret)
+		path := write("gossip", []byte(base64.StdEncoding.EncodeToString(secret)))
+		nodes = nil
+		endpoints := map[string]string{"node-01": addr(), "node-02": addr(), "node-03": addr()}
+		seed := addr()
+		for i := 1; i <= 3; i++ {
+			node := c
+			id := fmt.Sprintf("node-%02d", i)
+			node.Node.ID = id
+			node.Admin.Listen = addr()
+			proxy := *c.Proxy
+			proxy.Listen = addr()
+			proxy.Storage = filepath.Join(root, id)
+			node.Proxy = &proxy
+			node.Gossip = &gossip.Config{SecretFile: path, Bind: seed}
+			if i > 1 {
+				node.Gossip.Bind = "127.0.0.1:0"
+				node.Gossip.Seeds = []string{seed}
+			}
+			node.Peer = &peer.Config{Listen: endpoints[id], CAFile: filepath.Join(dir, "ca.crt"), CertFile: filepath.Join(dir, id+".crt"), KeyFile: filepath.Join(dir, id+".key"), Nodes: map[string]string{}}
+			for name, endpoint := range endpoints {
+				if name != id {
+					node.Peer.Nodes[name] = endpoint
+				}
+			}
+			nodes = append(nodes, node)
 		}
-	}()
-	for i := 0; i < 100; i++ {
-		r, e := http.Get("http://" + c.Admin.Listen + "/readyz")
-		if e == nil {
-			_ = r.Body.Close()
-			break
+	}
+	for _, node := range nodes {
+		child, stop := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() { done <- app.Run(child, node, slog.Default()) }()
+		defer func() {
+			stop()
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		}()
+		for i := 0; ; i++ {
+			r, e := http.Get("http://" + node.Admin.Listen + "/readyz")
+			if e == nil {
+				_ = r.Body.Close()
+				if r.StatusCode == 200 {
+					break
+				}
+			}
+			if i >= 200 {
+				t.Fatal("not ready", node.Node.ID)
+			}
+			time.Sleep(50 * time.Millisecond)
 		}
-		time.Sleep(50 * time.Millisecond)
 	}
 	run := func(args ...string) string {
 		t.Helper()
@@ -166,22 +210,32 @@ func TestEnginePull(t *testing.T) {
 		}
 		return strings.TrimSpace(string(out))
 	}
-	run("login", "-u", "tester", "--password-stdin", host)
-	for _, alias := range []string{"hub", "corp"} {
-		name := host + "/" + alias + "/team/demo:v1"
-		run("pull", name)
-		digests := run("image", "inspect", "--format", "{{json .RepoDigests}}", name)
-		var refs []string
-		if json.Unmarshal([]byte(digests), &refs) != nil || !strings.Contains(digests, digest.FromBytes(manifest).String()) {
-			t.Fatal(digests)
+	for _, node := range nodes {
+		host := node.Proxy.Listen
+		run("login", "-u", "tester", "--password-stdin", host)
+		for _, alias := range []string{"hub", "corp"} {
+			name := host + "/" + alias + "/team/demo:v1"
+			run("pull", name)
+			digests := run("image", "inspect", "--format", "{{json .RepoDigests}}", name)
+			var refs []string
+			if json.Unmarshal([]byte(digests), &refs) != nil || !strings.Contains(digests, digest.FromBytes(manifest).String()) {
+				t.Fatal(digests)
+			}
+			if out := run("run", "--rm", "--network=none", name); out != "osiServ pull successful" {
+				t.Fatal(out)
+			}
+			run("image", "rm", name)
+			t.Log(node.Node.ID, alias, digests, gets.Load())
 		}
-		if out := run("run", "--rm", "--network=none", name); out != "osiServ pull successful" {
-			t.Fatal(out)
+		for key := range objects {
+			d := digest.Digest(key)
+			data, err := os.ReadFile(filepath.Join(node.Proxy.Storage, "blobs", "sha256", d.Encoded()[:2], d.Encoded()))
+			if err != nil || digest.FromBytes(data) != d {
+				t.Fatal(node.Node.ID, "CAS mismatch", d, err)
+			}
 		}
-		run("image", "rm", name)
-		t.Log(alias, digests, gets.Load())
-	}
-	if gets.Load() != 2 {
-		t.Fatal("expected one layer and one configuration download", gets.Load())
+		if gets.Load() != 2 {
+			t.Fatal("expected one layer and one configuration download", gets.Load())
+		}
 	}
 }

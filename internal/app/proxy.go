@@ -85,12 +85,14 @@ func runProxy(ctx context.Context, admin net.Listener, c config.Config, log *slo
 	defer downloads.Close()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	handler := api.Handler{Access: users, Source: client, Store: store, Downloads: downloads}
 	if c.Peer != nil {
 		node, e := peer.New(c.Node.ID, *c.Peer, cluster, store)
 		if e != nil {
 			_ = ln.Close()
 			return e
 		}
+		handler.Peers = node
 		served := make(chan error, 1)
 		synced := make(chan struct{})
 		go func() { served <- node.Serve(); cancel() }()
@@ -103,7 +105,7 @@ func runProxy(ctx context.Context, admin net.Listener, c config.Config, log *slo
 			err = errors.Join(err, node.Shutdown(stop), <-served)
 		}()
 	}
-	srv := &http.Server{Handler: api.Handler{Access: users, Source: client, Store: store, Downloads: downloads},
+	srv := &http.Server{Handler: handler,
 		ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32768}
 	done := make(chan error, 1)
 	go func() {

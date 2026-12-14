@@ -105,6 +105,15 @@ func (i *Index) Owners(d digest.Digest) []string {
 	return owners
 }
 
+// Miss suppresses stale hints until a newer announcement or snapshot.
+func (i *Index) Miss(id string, d digest.Digest) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if p := i.peers[id]; p != nil {
+		delete(p.blobs, d)
+	}
+}
+
 type Source interface {
 	Inventory(context.Context, string) (Snapshot, error)
 }

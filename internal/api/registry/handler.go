@@ -28,6 +28,9 @@ type Source interface {
 }
 
 type Handler struct {
+	Peers interface {
+		TryFetch(context.Context, digest.Digest, int64) bool
+	}
 	Access    *auth.Access
 	Source    Source
 	Store     *cas.Store
@@ -196,6 +199,9 @@ func (h Handler) fetch(ctx context.Context, repo domain.Repository, d digest.Dig
 		return f.Close()
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
+	}
+	if h.Peers != nil && h.Peers.TryFetch(ctx, d, size) {
+		return nil
 	}
 	for attempt := 0; ; attempt++ {
 		resp, err := h.Source.Blob(ctx, repo, d, false)

@@ -37,6 +37,7 @@ type Cluster interface {
 }
 
 type Node struct {
+	selector  selector
 	cluster   Cluster
 	store     *cas.Store
 	clients   map[string]*http.Client
@@ -70,7 +71,9 @@ func New(id string, c Config, cluster Cluster, store *cas.Store) (*Node, error) 
 	cfg.ClientAuth = tls.RequireAndVerifyClientCert
 	cfg.MinVersion = tls.VersionTLS13
 	n := &Node{cluster: cluster, store: store, clients: make(map[string]*http.Client), addresses: make(map[string]string)}
+	n.selector.peers = make(map[string]*stats)
 	for name, addr := range c.Nodes {
+		n.selector.peers[name] = &stats{}
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil || host == "" || port == "" || name == "" || name == id {
 			return nil, errors.New("invalid peer address")

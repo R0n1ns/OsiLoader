@@ -84,7 +84,7 @@ func TestRegistry(t *testing.T) {
 	d := digest.FromString(src.data)
 	manager := download.New(2)
 	defer manager.Close()
-	h := Handler{a, src, store, manager}
+	h := Handler{Access: a, Source: src, Store: store, Downloads: manager}
 	call := func(method, path, rg string, status int) *httptest.ResponseRecorder {
 		t.Helper()
 		r := httptest.NewRequest(method, "https://localhost"+path, nil)
