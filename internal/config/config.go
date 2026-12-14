@@ -22,6 +22,7 @@ type Registry struct {
 }
 
 type Proxy struct {
+	QuotaBytes    int64               `yaml:"quota_bytes"`
 	MaxConcurrent int                 `yaml:"max_concurrent"`
 	Listen        string              `yaml:"listen"`
 	CertFile      string              `yaml:"cert_file"`
@@ -71,8 +72,8 @@ func Load(path string) (Config, error) {
 		return c, fmt.Errorf("peer requires proxy and gossip")
 	}
 	if p := c.Proxy; p != nil {
-		if p.MaxConcurrent < 0 {
-			return c, fmt.Errorf("negative download limit")
+		if p.MaxConcurrent < 0 || p.QuotaBytes < 0 {
+			return c, fmt.Errorf("negative proxy limit")
 		}
 		addr, err := netip.ParseAddrPort(p.Listen)
 		if err != nil || addr.Port() == 0 || p.CertFile == "" || p.KeyFile == "" || p.UsersFile == "" || p.ACLFile == "" || p.Storage == "" || len(p.Registries) == 0 {

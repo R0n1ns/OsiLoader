@@ -49,6 +49,8 @@ func fail(w http.ResponseWriter, status int, code string) {
 
 func upstreamError(w http.ResponseWriter, err error, unknown string) {
 	switch {
+	case errors.Is(err, cas.ErrQuota):
+		fail(w, 507, "UNKNOWN")
 	case errors.Is(err, upstream.StatusError(404)):
 		fail(w, 404, unknown)
 	case errors.Is(err, auth.ErrDenied), errors.Is(err, upstream.StatusError(403)):

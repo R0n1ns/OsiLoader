@@ -188,6 +188,13 @@ func TestRegistry(t *testing.T) {
 	if err := store.Delete(d); err != nil {
 		t.Fatal(err)
 	}
+	small, err := cas.OpenWithQuota(t.TempDir(), idx, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Store = small
+	call("GET", path, "", 507)
+	h.Store = store
 	src.data = "broken"
 	call("GET", path, "", 502)
 	for status, want := range map[int]int{403: 403, 404: 404, 429: 429, 500: 502} {

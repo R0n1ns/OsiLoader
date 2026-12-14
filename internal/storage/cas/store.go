@@ -24,16 +24,25 @@ type Index interface {
 	Reconcile(map[digest.Digest]int64) error
 	Record(digest.Digest, int64) error
 	Forget(digest.Digest) error
+	Oldest() ([]digest.Digest, error)
 }
 
 type Store struct {
-	root  string
-	index Index
-	mu    sync.RWMutex
+	root                  string
+	index                 Index
+	mu                    sync.Mutex
+	entries               map[digest.Digest]*entry
+	limit, used, reserved int64
 }
 
 func Open(root string, index Index) (*Store, error) {
-	if root == "" || index == nil {
+	return OpenWithQuota(root, index, DefaultQuota)
+}
+func OpenWithQuota(root string, index Index, limit int64) (*Store, error) {
+	if limit == 0 {
+		limit = DefaultQuota
+	}
+	if root == "" || index == nil || limit < 0 {
 		return nil, errors.New("storage root and index required")
 	}
 	for _, sub := range []string{"tmp", "blobs/sha256"} {
@@ -41,7 +50,7 @@ func Open(root string, index Index) (*Store, error) {
 			return nil, err
 		}
 	}
-	s := &Store{root: root, index: index}
+	s := &Store{root: root, index: index, limit: limit, entries: make(map[digest.Digest]*entry)}
 	tmp := filepath.Join(root, "tmp")
 	parts, err := os.ReadDir(tmp)
 	if err != nil {
@@ -81,12 +90,17 @@ func Open(root string, index Index) (*Store, error) {
 			return os.Remove(path)
 		}
 		inventory[d] = n
+		s.entries[d] = &entry{size: n}
+		s.used += n
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	if err = index.Reconcile(inventory); err != nil {
+		return nil, err
+	}
+	if err = s.reserve(0); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -99,29 +113,11 @@ func (s *Store) path(d digest.Digest) (string, error) {
 	return filepath.Join(s.root, "blobs", "sha256", d.Encoded()[:2], d.Encoded()), nil
 }
 
-func (s *Store) Read(d digest.Digest) (*os.File, error) {
-	p, err := s.path(d)
-	if err != nil {
-		return nil, err
-	}
-	// On Windows a concurrent open can fail while rename is publishing p.
-	// Protect only the handle acquisition, never the body transfer.
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return os.Open(p)
-}
-
+func (s *Store) Read(d digest.Digest) (*File, error) { return s.open(d, true) }
 func (s *Store) Delete(d digest.Digest) error {
-	p, err := s.path(d)
-	if err != nil {
-		return err
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return s.index.Forget(d)
+	return s.remove(d)
 }
 
 type stream struct {
@@ -145,6 +141,20 @@ func (s *Store) Put(ctx context.Context, d digest.Digest, size int64, src io.Rea
 	if size < 0 || size == 1<<63-1 {
 		return ErrIntegrity
 	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if err = s.reserve(size); err != nil {
+		return err
+	}
+	reserved := true
+	defer func() {
+		if reserved {
+			s.mu.Lock()
+			s.reserved -= size
+			s.mu.Unlock()
+		}
+	}()
 	f, err := os.CreateTemp(filepath.Join(s.root, "tmp"), "blob-*")
 	if err != nil {
 		return err
@@ -167,6 +177,8 @@ func (s *Store) Put(ctx context.Context, d digest.Digest, size int64, src io.Rea
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.reserved -= size
+	reserved = false
 	if err = ctx.Err(); err != nil {
 		return err
 	}
@@ -176,15 +188,23 @@ func (s *Store) Put(ctx context.Context, d digest.Digest, size int64, src io.Rea
 	// A concurrent writer may already have published this immutable blob.
 	// Replacing it can break readers on Windows. Repair only the index.
 	if info, statErr := os.Lstat(p); statErr == nil {
-		if !info.Mode().IsRegular() || info.Size() != n {
+		if item := s.entries[d]; item == nil || item.damaged || !info.Mode().IsRegular() || info.Size() != n {
 			return ErrIntegrity
 		}
 		return s.index.Record(d, n)
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return statErr
 	}
+	if prev := s.entries[d]; prev != nil && prev.readers > 0 {
+		return ErrBusy
+	}
 	if err = os.Rename(f.Name(), p); err != nil {
 		return fmt.Errorf("publish blob: %w", err)
 	}
+	if prev := s.entries[d]; prev != nil {
+		s.used -= prev.size
+	}
+	s.entries[d] = &entry{size: n}
+	s.used += n
 	return s.index.Record(d, n)
 }

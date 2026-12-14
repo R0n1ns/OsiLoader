@@ -3,10 +3,12 @@
 package metadata
 
 import (
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -96,6 +98,33 @@ func record(b *bolt.Bucket, d digest.Digest, size int64, touch bool) error {
 
 func (i *Index) Record(d digest.Digest, size int64) error {
 	return i.db.Update(func(tx *bolt.Tx) error { return record(tx.Bucket([]byte(blobs)), d, size, true) })
+}
+
+func (i *Index) Oldest() ([]digest.Digest, error) {
+	keys := make([]digest.Digest, 0)
+	times := make(map[digest.Digest]time.Time)
+	err := i.db.View(func(tx *bolt.Tx) error {
+		return tx.Bucket([]byte(blobs)).ForEach(func(k, v []byte) error {
+			b, e := decode(v)
+			if e != nil {
+				return e
+			}
+			d := digest.Digest(k)
+			times[d] = b.Accessed
+			keys = append(keys, d)
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(keys, func(a, b digest.Digest) int {
+		if n := times[a].Compare(times[b]); n != 0 {
+			return n
+		}
+		return cmp.Compare(a, b)
+	})
+	return keys, nil
 }
 
 func (i *Index) Forget(d digest.Digest) error {

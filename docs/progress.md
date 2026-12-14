@@ -61,3 +61,7 @@ HTTP/2 с mTLS, ограничение адресов по node ID, сверка
 ## 12 — DONE
 
 После обрыва на 50% и порчи тест подтвердил выбор резерва и изоляцию на 30 с. Проверены ограниченные повторы, сохранение связей в bbolt, сброс при смене endpoint и отказе доступа. Пройдены make verify, test-integration, test-cluster, Docker tmpfs с ENOSPC и Linux E2E без gossip и после рестарта без приватного registry (Docker 115,43 с, Podman 129,83 с за сценарий). Покрытие API 90,6%, peer 92,6%, metadata 92%, registry 90,4%, app 85,5%. При недоступности registry нужны локальные подтверждения и ACL, теги недоступны. Далее 13 — квота и LRU.
+
+## 13 — DONE
+
+Квота CAS 50 GiB, тест 90 → 75 байт, резервы, открытые файлы, ежечасная проверка SHA-256, восстановление после unlink и повторное объявление в gossip. Сортировка LRU только при очистке. Пройдены make verify, test-integration, test-cluster, Docker tmpfs ENOSPC и Linux E2E Docker 58,07 с и Podman 48,05 с. Параллельный запуск дал таймауты TestProxy и старта containerd. При последовательном прогоне без изменения таймаутов TestProxy прошёл 5 из 5. Покрытие CAS 90,7%, metadata 90,8%, gossip 92,2%. Метаданные вне квоты. Далее 14 — Prometheus и Grafana.

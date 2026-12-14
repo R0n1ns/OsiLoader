@@ -6,6 +6,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	"log/slog"
 	"os"
+	"osiServ/internal/storage/cas"
 	"osiServ/internal/storage/metadata"
 	"path/filepath"
 	"testing"
@@ -105,6 +106,20 @@ func TestMembership(t *testing.T) {
 		t.Fatal(err)
 	}
 	wait(0)
+	store, e := cas.OpenWithQuota(t.TempDir(), idx, 10)
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, data := range []string{"layer", "other", "layer"} {
+		if err := store.Put(t.Context(), digest.FromString(data), 5, bytes.NewBufferString(data)); err != nil {
+			t.Fatal(err)
+		}
+		if data == "layer" {
+			wait(1)
+		} else {
+			wait(0)
+		}
+	}
 	d := create("d", secret, seed)
 	await(t, 4, a, b, c, d)
 	foreign := create("foreign", key(t, 2))

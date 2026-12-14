@@ -80,7 +80,7 @@ func runProxy(ctx context.Context, admin net.Listener, c config.Config, log *slo
 	if cluster != nil {
 		inventory = cluster.Advertise(index)
 	}
-	store, err := cas.Open(p.Storage, inventory)
+	store, err := cas.OpenWithQuota(p.Storage, inventory, p.QuotaBytes)
 	if err != nil {
 		return err
 	}
@@ -92,6 +92,23 @@ func runProxy(ctx context.Context, admin net.Listener, c config.Config, log *slo
 	defer downloads.Close()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	scrubbed := make(chan struct{})
+	go func() {
+		defer close(scrubbed)
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if e := store.Scrub(ctx); e != nil && ctx.Err() == nil {
+					log.Error("cache verification failed", "error", e)
+				}
+			}
+		}
+	}()
+	defer func() { cancel(); <-scrubbed }()
 	handler := api.Handler{Proofs: index, Access: users, Source: client, Store: store, Downloads: downloads}
 	if c.Peer != nil {
 		node, e := peer.New(c.Node.ID, *c.Peer, cluster, store)

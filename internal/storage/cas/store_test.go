@@ -119,7 +119,14 @@ func TestRecovery(t *testing.T) {
 }
 
 func (m memoryIndex) Record(d digest.Digest, n int64) error { m[d] = n; return nil }
-func (m memoryIndex) Forget(d digest.Digest) error          { delete(m, d); return nil }
+func (m memoryIndex) Oldest() ([]digest.Digest, error) {
+	var keys []digest.Digest
+	for d := range m {
+		keys = append(keys, d)
+	}
+	return keys, nil
+}
+func (m memoryIndex) Forget(d digest.Digest) error { delete(m, d); return nil }
 
 func TestStore(t *testing.T) {
 	root := t.TempDir()

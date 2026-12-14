@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/opencontainers/go-digest"
+	"osiServ/internal/storage/cas"
 )
 
 type stats struct {
@@ -82,6 +83,10 @@ func (n *Node) TryFetch(ctx context.Context, d digest.Digest, size int64) bool {
 		if err == nil {
 			n.selector.release(id, time.Duration(first.Load()), false)
 			return true
+		}
+		if errors.Is(err, cas.ErrQuota) {
+			n.selector.release(id, 0, false)
+			return false
 		}
 		n.selector.release(id, 0, ctx.Err() == nil && !errors.Is(err, ErrMissing))
 		if errors.Is(err, ErrMissing) {

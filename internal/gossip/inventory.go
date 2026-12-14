@@ -82,6 +82,7 @@ func (p *published) Record(d digest.Digest, n int64) error {
 	p.inv.change(d, n, false)
 	return nil
 }
+func (p *published) Oldest() ([]digest.Digest, error) { return p.db.Oldest() }
 func (p *published) Forget(d digest.Digest) error {
 	if err := p.db.Forget(d); err != nil {
 		return err
