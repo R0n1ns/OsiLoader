@@ -67,3 +67,7 @@ TestPersistentLRU заполняет 89 из 100 байт, открывает с
 В PowerShell запустите `./scripts/check-monitoring.ps1`. Скрипт проверяет 18 выражений через promtool и загрузку пяти разделов через API временной Grafana на loopback. Нужны образы prom/prometheus:v3.5.0 и grafana/grafana:12.1.0. Linux E2E считывает /metrics каждого узла и сверяет объём тел из журнала registry, загрузки peer, размер CAS и число участников.
 
 Команда `go test -run '^$' -bench BenchmarkRequest -benchmem -count=3 ./internal/metrics` сравнивает один ответ 200 в памяти без инструментирования и с метриками, генерацией ID и кодированием JSON в io.Discard. TestMetrics проверяет постоянство числа рядов при 100 разных путях и отсутствие чувствительных полей.
+
+## Docker Compose
+
+[Инструкция для Linux](compose.md) описывает подготовку, проверку через оба движка и повторное развёртывание. Для проверки сохранности запустите make cluster-persisted после перезапуска до следующего cluster-check, чтобы тест не успел заново заполнить registry.

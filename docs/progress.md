@@ -69,3 +69,7 @@ HTTP/2 с mTLS, ограничение адресов по node ID, сверка
 ## 14 — DONE
 
 Отдельные реестры Prometheus, JSON-лог с ID, 5 разделов Grafana. Проверены make verify, integration, cluster, Linux E2E Docker и Podman (1 448 436 байт от registry на A, столько же от соседей на B и C), 100 разных путей без роста рядов, promtool 18 запросов и загрузка в Grafana 12.1. Покрытие metrics 97,4%, app 80,4%. Медиана трёх BenchmarkRequest на Windows с ID, JSON в io.Discard и метриками 6,75 мкс против 0,54 мкс без них. Замер без сетевого ввода-вывода. Далее 15 — Compose.
+
+## 15 — DONE
+
+Генератор Compose для 1, 3 и 5 узлов, HTTPS, два registry, Nginx и мониторинг. На изолированном Linux в WSL проверены 3 узла, 9 контейнеров, PREBUILT=1, cluster-up/check/down, повторное развёртывание с сохранением томов, CLUSTER=1 test-e2e (Docker и Podman, 12 комбинаций). После включения буферизации 1 417 428 байт при 256 КиБ/с заняли 5,44 и 5,57 с. Для 1 и 5 узлов проверен compose config. Пройдены три unittest, Ruff, make verify, интеграция и кластер. Покрытие Go 80,4–98,1%, CAS 91%. Далее 16 — матрица измерений.
