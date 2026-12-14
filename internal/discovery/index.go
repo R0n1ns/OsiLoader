@@ -41,6 +41,7 @@ type Index struct {
 	mu      sync.RWMutex
 	peers   map[string]*remote
 	changes chan string
+	events  uint64
 }
 
 func New() *Index { return &Index{peers: make(map[string]*remote), changes: make(chan string, 256)} }
@@ -83,6 +84,7 @@ func (i *Index) Apply(e Event) bool {
 	if e.Sequence > p.high+1 {
 		i.request(e.Node)
 	}
+	i.events++
 	p.high = max(p.high, e.Sequence)
 	p.latest[e.Digest] = e.Sequence
 	if e.Removed {
@@ -92,6 +94,8 @@ func (i *Index) Apply(e Event) bool {
 	}
 	return true
 }
+
+func (i *Index) Events() uint64 { i.mu.RLock(); defer i.mu.RUnlock(); return i.events }
 
 func (i *Index) Owners(d digest.Digest) []string {
 	i.mu.RLock()

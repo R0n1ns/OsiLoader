@@ -16,6 +16,7 @@ import (
 	"osiServ/internal/config"
 	"osiServ/internal/download"
 	"osiServ/internal/gossip"
+	"osiServ/internal/metrics"
 	"osiServ/internal/peer"
 	"osiServ/internal/registry"
 	"osiServ/internal/storage/cas"
@@ -109,13 +110,29 @@ func runProxy(ctx context.Context, admin net.Listener, c config.Config, log *slo
 		}
 	}()
 	defer func() { cancel(); <-scrubbed }()
-	handler := api.Handler{Proofs: index, Access: users, Source: client, Store: store, Downloads: downloads}
+	m := metrics.New()
+	m.Gauge("cache_bytes", "Published layer bytes.", func() float64 { used, _, _ := store.Stats(); return float64(used) })
+	m.Counter("evictions_total", "Layers evicted under quota pressure.", func() float64 { _, n, _ := store.Stats(); return float64(n) })
+	m.Counter("scrub_errors_total", "Corrupt layers detected by scheduled scans.", func() float64 { _, _, n := store.Stats(); return float64(n) })
+	m.Gauge("active_downloads", "Occupied transfer slots.", func() float64 { return float64(downloads.Active()) })
+	m.Gauge("waiting_requests", "Queued and coalesced requests.", func() float64 { return float64(downloads.Waiting()) })
+	m.Gauge("members", "Nodes including self.", func() float64 {
+		if cluster == nil {
+			return 1
+		}
+		return float64(len(cluster.Members()))
+	})
+	if cluster != nil {
+		m.Counter("events_total", "Accepted gossip announcements.", func() float64 { return float64(cluster.Index().Events()) })
+	}
+	handler := api.Handler{Metrics: m, Proofs: index, Access: users, Source: client, Store: store, Downloads: downloads}
 	if c.Peer != nil {
 		node, e := peer.New(c.Node.ID, *c.Peer, cluster, store)
 		if e != nil {
 			_ = ln.Close()
 			return e
 		}
+		node.Metrics = m
 		handler.Peers = node
 		served := make(chan error, 1)
 		synced := make(chan struct{})
@@ -129,7 +146,7 @@ func runProxy(ctx context.Context, admin net.Listener, c config.Config, log *slo
 			err = errors.Join(err, node.Shutdown(stop), <-served)
 		}()
 	}
-	srv := &http.Server{Handler: handler,
+	srv := &http.Server{Handler: m.Wrap(log.With("node", c.Node.ID), handler),
 		ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32768}
 	done := make(chan error, 1)
 	go func() {
@@ -138,7 +155,7 @@ func runProxy(ctx context.Context, admin net.Listener, c config.Config, log *slo
 		done <- err
 	}()
 	log.Info("registry listening", "address", ln.Addr().String())
-	adminErr := serve(ctx, admin, c.ShutdownTimeout, log.With("node", c.Node.ID))
+	adminErr := serve(ctx, admin, c.ShutdownTimeout, log.With("node", c.Node.ID), m.Handler())
 	shutdown, stop := context.WithTimeout(context.Background(), c.ShutdownTimeout)
 	defer stop()
 	err = srv.Shutdown(shutdown)

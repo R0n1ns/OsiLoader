@@ -28,11 +28,12 @@ type Index interface {
 }
 
 type Store struct {
-	root                  string
-	index                 Index
-	mu                    sync.Mutex
-	entries               map[digest.Digest]*entry
-	limit, used, reserved int64
+	root                   string
+	index                  Index
+	mu                     sync.Mutex
+	evictions, corruptions uint64
+	entries                map[digest.Digest]*entry
+	limit, used, reserved  int64
 }
 
 func Open(root string, index Index) (*Store, error) {

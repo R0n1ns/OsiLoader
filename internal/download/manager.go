@@ -85,6 +85,17 @@ func (m *Manager) run(ctx context.Context, key digest.Digest, job *transfer, wor
 	m.mu.Unlock()
 }
 
+func (m *Manager) Active() int { return len(m.slots) }
+func (m *Manager) Waiting() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	total := 0
+	for _, job := range m.active {
+		total += job.waiters
+	}
+	return max(0, total-len(m.slots))
+}
+
 // Close stops queued and active transfers before closing the storage index.
 func (m *Manager) Close() {
 	m.mu.Lock()

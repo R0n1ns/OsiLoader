@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -70,7 +72,7 @@ func TestEnginePull(t *testing.T) {
 		t.Fatal(err)
 	}
 	objects, manifest := image(t, binary)
-	var gets atomic.Int64
+	var gets, transferred atomic.Int64
 	fixture := func(private bool) *httptest.Server {
 		return httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			user, pass, ok := r.BasicAuth()
@@ -98,7 +100,11 @@ func TestEnginePull(t *testing.T) {
 			w.Header().Set("Content-Length", fmt.Sprint(len(b)))
 			if r.Method == "GET" {
 				gets.Add(1)
-				_, _ = w.Write(b)
+				n, e := w.Write(b)
+				if e != nil {
+					t.Error(e)
+				}
+				transferred.Add(int64(n))
 			}
 		}))
 	}
@@ -249,6 +255,46 @@ func TestEnginePull(t *testing.T) {
 		}
 		if gets.Load() != 2 {
 			t.Fatal("expected one layer and one configuration download", gets.Load())
+		}
+	}
+	var size int64
+	for _, b := range objects {
+		size += int64(len(b))
+	}
+	if transferred.Load() != size {
+		t.Fatal("registry journal mismatch")
+	}
+	for i, node := range nodes {
+		resp, e := http.Get("http://" + node.Admin.Listen + "/metrics")
+		if e != nil {
+			t.Fatal(e)
+		}
+		data, e := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if e != nil || resp.StatusCode != 200 {
+			t.Fatal(e, resp.StatusCode)
+		}
+		expected := map[string]int64{"osiserv_cache_bytes": size, "osiserv_members": int64(len(nodes))}
+		for _, source := range []string{"registry", "peer"} {
+			key := `osiserv_received_bytes_total{source="` + source + `"}`
+			expected[key] = 0
+			if (i == 0) == (source == "registry") {
+				expected[key] = size
+			}
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			name, value, _ := strings.Cut(line, " ")
+			if want, ok := expected[name]; ok {
+				got, e := strconv.ParseFloat(value, 64)
+				if e != nil || got != float64(want) {
+					t.Fatal(node.Node.ID, line, want)
+				}
+				t.Log(node.Node.ID, line)
+				delete(expected, name)
+			}
+		}
+		if len(expected) != 0 {
+			t.Fatal("missing metrics", expected)
 		}
 	}
 	stopAll()

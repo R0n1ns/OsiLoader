@@ -53,6 +53,7 @@ func TestCoalesce(t *testing.T) {
 				})
 			}
 			waitFor(t, func() bool { m.mu.Lock(); defer m.mu.Unlock(); j := m.active[key]; return j != nil && j.waiters == n })
+			waitFor(t, func() bool { return m.Active() == 1 && m.Waiting() == n-1 })
 			if n > 1 {
 				cancel()
 				if err := <-first; !errors.Is(err, context.Canceled) {

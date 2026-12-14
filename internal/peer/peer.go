@@ -19,6 +19,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	"osiServ/internal/auth"
 	"osiServ/internal/discovery"
+	"osiServ/internal/metrics"
 	"osiServ/internal/storage/cas"
 )
 
@@ -37,6 +38,7 @@ type Cluster interface {
 }
 
 type Node struct {
+	Metrics   *metrics.Metrics
 	selector  selector
 	cluster   Cluster
 	store     *cas.Store
@@ -150,7 +152,7 @@ func (n *Node) serveBlob(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = f.Close() }()
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Docker-Content-Digest", d.String())
-	http.ServeContent(w, r, "", time.Time{}, f)
+	n.Metrics.Send(w, r, f, true)
 }
 
 var ErrMissing = errors.New("peer does not have blob")
@@ -181,6 +183,9 @@ func (n *Node) get(ctx context.Context, id, path string) (*http.Response, error)
 
 // Fetch uses the same atomic SHA-256 verification as registry downloads.
 func (n *Node) Fetch(ctx context.Context, id string, d digest.Digest, size int64) error {
+	return n.Metrics.Attempt(metrics.Peer, cas.ErrIntegrity, func(wrap func(io.Reader) io.Reader) error { return n.fetch(ctx, id, d, size, wrap) })
+}
+func (n *Node) fetch(ctx context.Context, id string, d digest.Digest, size int64, wrap func(io.Reader) io.Reader) error {
 	if d.Validate() != nil || d.Algorithm() != digest.SHA256 {
 		return cas.ErrIntegrity
 	}
@@ -196,7 +201,7 @@ func (n *Node) Fetch(ctx context.Context, id string, d digest.Digest, size int64
 	}
 	timer := time.AfterFunc(15*time.Second, cancel)
 	defer timer.Stop()
-	return n.store.Put(ctx, d, size, progressReader{resp.Body, timer})
+	return n.store.Put(ctx, d, size, progressReader{wrap(resp.Body), timer})
 }
 
 type progressReader struct {

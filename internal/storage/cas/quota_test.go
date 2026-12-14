@@ -62,6 +62,9 @@ func TestQuota(t *testing.T) {
 	}
 	check(put("abc"))
 	check(put("xyz"))
+	if used, evicted, _ := s.Stats(); used != 9 || evicted != 1 {
+		t.Fatal(used, evicted)
+	}
 	if s.used != 9 || s.reserved != 0 {
 		t.Fatal(s.used, s.reserved)
 	}

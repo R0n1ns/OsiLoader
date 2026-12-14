@@ -113,6 +113,7 @@ func (s *Store) reserve(size int64) error {
 				if err = s.remove(d); err != nil {
 					return err
 				}
+				s.evictions++
 			}
 		}
 		if s.used > available {
@@ -121,6 +122,12 @@ func (s *Store) reserve(size int64) error {
 	}
 	s.reserved += size
 	return nil
+}
+
+func (s *Store) Stats() (int64, uint64, uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.used, s.evictions, s.corruptions
 }
 
 // Scrub reads one file at a time without advancing its LRU position.
@@ -147,6 +154,7 @@ func (s *Store) Scrub(ctx context.Context) error {
 		if err == nil && hash.Digest() != d {
 			s.mu.Lock()
 			s.entries[d].damaged = true
+			s.corruptions++
 			s.mu.Unlock()
 		}
 		if err = errors.Join(err, f.Close()); err != nil {

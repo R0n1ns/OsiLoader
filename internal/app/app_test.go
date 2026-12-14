@@ -27,7 +27,7 @@ func TestLifecycle(t *testing.T) {
 			t.Fatal("busy port accepted")
 		}
 		done := make(chan error, 1)
-		go func() { done <- serve(ctx, ln, time.Second, slog.Default()) }()
+		go func() { done <- serve(ctx, ln, time.Second, slog.Default(), nil) }()
 		client := http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{}}
 		for path, want := range map[string]int{"/healthz": 200, "/readyz": 200, "/": 404} {
 			resp, err := client.Get("http://" + addr + path)

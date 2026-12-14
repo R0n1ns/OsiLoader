@@ -65,3 +65,7 @@ HTTP/2 с mTLS, ограничение адресов по node ID, сверка
 ## 13 — DONE
 
 Квота CAS 50 GiB, тест 90 → 75 байт, резервы, открытые файлы, ежечасная проверка SHA-256, восстановление после unlink и повторное объявление в gossip. Сортировка LRU только при очистке. Пройдены make verify, test-integration, test-cluster, Docker tmpfs ENOSPC и Linux E2E Docker 58,07 с и Podman 48,05 с. Параллельный запуск дал таймауты TestProxy и старта containerd. При последовательном прогоне без изменения таймаутов TestProxy прошёл 5 из 5. Покрытие CAS 90,7%, metadata 90,8%, gossip 92,2%. Метаданные вне квоты. Далее 14 — Prometheus и Grafana.
+
+## 14 — DONE
+
+Отдельные реестры Prometheus, JSON-лог с ID, 5 разделов Grafana. Проверены make verify, integration, cluster, Linux E2E Docker и Podman (1 448 436 байт от registry на A, столько же от соседей на B и C), 100 разных путей без роста рядов, promtool 18 запросов и загрузка в Grafana 12.1. Покрытие metrics 97,4%, app 80,4%. Медиана трёх BenchmarkRequest на Windows с ID, JSON в io.Discard и метриками 6,75 мкс против 0,54 мкс без них. Замер без сетевого ввода-вывода. Далее 15 — Compose.

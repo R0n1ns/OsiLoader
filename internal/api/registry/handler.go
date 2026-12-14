@@ -18,6 +18,7 @@ import (
 	"osiServ/internal/auth"
 	"osiServ/internal/domain"
 	"osiServ/internal/download"
+	"osiServ/internal/metrics"
 	upstream "osiServ/internal/registry"
 	"osiServ/internal/storage/cas"
 )
@@ -28,7 +29,8 @@ type Source interface {
 }
 
 type Handler struct {
-	Proofs interface {
+	Metrics *metrics.Metrics
+	Proofs  interface {
 		Proof(domain.Repository, string) ([]byte, error)
 		SaveProof(domain.Repository, string, []byte) error
 	}
@@ -208,6 +210,7 @@ func (h Handler) blob(w http.ResponseWriter, r *http.Request, user string, repo 
 		return
 	}
 	file, err := h.Store.Read(d)
+	h.Metrics.Lookup(err == nil)
 	if errors.Is(err, os.ErrNotExist) {
 		err = h.Downloads.Do(r.Context(), d, func(ctx context.Context) error {
 			return h.fetch(ctx, repo, d, size)
@@ -225,7 +228,7 @@ func (h Handler) blob(w http.ResponseWriter, r *http.Request, user string, repo 
 	defer func() { _ = file.Close() }()
 	w.Header().Set("Docker-Content-Digest", d.String())
 	w.Header().Set("Content-Type", "application/octet-stream")
-	http.ServeContent(w, r, "", time.Time{}, file)
+	h.Metrics.Send(w, r, file, false)
 }
 
 func (h Handler) fetch(ctx context.Context, repo domain.Repository, d digest.Digest, size int64) error {
@@ -239,11 +242,14 @@ func (h Handler) fetch(ctx context.Context, repo domain.Repository, d digest.Dig
 		return nil
 	}
 	for attempt := 0; ; attempt++ {
-		resp, err := h.Source.Blob(ctx, repo, d, false)
-		if err == nil {
-			err = h.Store.Put(ctx, d, size, resp.Body)
-			_ = resp.Body.Close()
-		}
+		err := h.Metrics.Attempt(metrics.Registry, cas.ErrIntegrity, func(wrap func(io.Reader) io.Reader) error {
+			resp, err := h.Source.Blob(ctx, repo, d, false)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = resp.Body.Close() }()
+			return h.Store.Put(ctx, d, size, wrap(resp.Body))
+		})
 		var status upstream.StatusError
 		retry := errors.Is(err, upstream.ErrUpstream) || errors.Is(err, io.ErrUnexpectedEOF) || (errors.As(err, &status) && status >= 500)
 		if !retry || attempt == 2 {

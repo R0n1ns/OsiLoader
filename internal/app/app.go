@@ -30,12 +30,15 @@ func Run(ctx context.Context, c config.Config, log *slog.Logger) (result error) 
 	if c.Proxy != nil {
 		return runProxy(ctx, ln, c, log, cluster)
 	}
-	return serve(ctx, ln, c.ShutdownTimeout, log.With("node", c.Node.ID))
+	return serve(ctx, ln, c.ShutdownTimeout, log.With("node", c.Node.ID), nil)
 }
 
-func serve(ctx context.Context, ln net.Listener, timeout time.Duration, log *slog.Logger) error {
+func serve(ctx context.Context, ln net.Listener, timeout time.Duration, log *slog.Logger, metrics http.Handler) error {
 	var ready atomic.Bool
 	mux := http.NewServeMux()
+	if metrics != nil {
+		mux.Handle("GET /metrics", metrics)
+	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
 		if !ready.Load() {
