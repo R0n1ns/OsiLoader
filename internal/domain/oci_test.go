@@ -1,11 +1,40 @@
 package domain
 
 import (
+	"crypto/sha256"
+	"errors"
 	"strings"
 	"testing"
 
+	"github.com/opencontainers/go-digest"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 )
+
+func FuzzParseDigest(f *testing.F) {
+	valid := "sha256:" + strings.Repeat("0123456789abcdef", 4)
+	for _, raw := range []string{
+		valid, "", valid[:len(valid)-1], valid + "0", valid + "\n",
+		strings.ToUpper(valid), "sha256:" + strings.Repeat("A", 64),
+		"sha256:" + strings.Repeat("0", 63) + "g",
+		"sha256:" + strings.Repeat("0", 62) + "é",
+		"sha512:" + strings.Repeat("0", 128), valid[:8] + ":" + valid[9:],
+	} {
+		f.Add(raw)
+	}
+	f.Fuzz(func(t *testing.T, raw string) {
+		want, referenceErr := digest.Parse(raw)
+		got, err := ParseDigest(raw)
+		if referenceErr == nil && want.Algorithm() == digest.SHA256 && len(want.Encoded()) == 2*sha256.Size {
+			if err != nil || got != want {
+				t.Fatalf("ParseDigest(%q) = %q, %v, want %q", raw, got, err, want)
+			}
+			return
+		}
+		if got != "" || !errors.Is(err, ErrDigest) {
+			t.Fatalf("ParseDigest(%q) = %q, %v, want ErrDigest", raw, got, err)
+		}
+	})
+}
 
 func TestReference(t *testing.T) {
 	d := "sha256:" + strings.Repeat("a", 64)

@@ -27,11 +27,18 @@ type Reference struct {
 }
 
 func ParseDigest(raw string) (digest.Digest, error) {
-	d, err := digest.Parse(raw)
-	if err != nil || d.Algorithm() != digest.SHA256 || len(d.Encoded()) != 2*sha256.Size {
+	const prefix = "sha256:"
+	if len(raw) != len(prefix)+2*sha256.Size || !strings.HasPrefix(raw, prefix) {
 		return "", ErrDigest
 	}
-	return d, nil
+	for i := len(prefix); i < len(raw); i++ {
+		c := raw[i]
+		if c >= '0' && c <= '9' || c >= 'a' && c <= 'f' {
+			continue
+		}
+		return "", ErrDigest
+	}
+	return digest.Digest(raw), nil
 }
 
 // ParseReference expects the portion after the local proxy hostname.
