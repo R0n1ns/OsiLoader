@@ -66,7 +66,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def request(url, user=None, method="GET", body=None, expected=200):
+def request(url, user=None, method="GET", body=None, expected=200, *, timeout=30):
     ctx = ssl.create_default_context(cafile=str(LAB / "ca.crt"))
     client = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
@@ -78,6 +78,8 @@ def request(url, user=None, method="GET", body=None, expected=200):
         headers["Content-Type"] = (
             headers["Accept"] if "/manifests/" in url else "application/octet-stream"
         )
+    if hasattr(body, "fileno"):
+        headers["Content-Length"] = str(os.fstat(body.fileno()).st_size - body.tell())
     if user:
         secret = (LAB / (user + ".password")).read_text()
         headers["Authorization"] = (
@@ -85,7 +87,7 @@ def request(url, user=None, method="GET", body=None, expected=200):
         )
     req = urllib.request.Request(url, method=method, data=body, headers=headers)
     try:
-        response = client.open(req, timeout=30)
+        response = client.open(req, timeout=timeout)
     except urllib.error.HTTPError as error:
         response = error
     with response:
@@ -96,15 +98,24 @@ def request(url, user=None, method="GET", body=None, expected=200):
         return response.read(), response.headers
 
 
-def seed(base, objects, manifest):
+def seed(base, objects, manifest, *, timeout=30):
     for key, body in objects.items():
-        _, headers = request(base + "/blobs/uploads/", "writer", "POST", b"", 202)
+        _, headers = request(
+            base + "/blobs/uploads/", "writer", "POST", b"", 202, timeout=timeout
+        )
         location = urllib.parse.urljoin(base + "/", headers["Location"])
         if urllib.parse.urlsplit(location)[:2] != urllib.parse.urlsplit(base)[:2]:
             raise RuntimeError("foreign upload location")
         sep = "&" if "?" in location else "?"
-        request(location + sep + "digest=" + key, "writer", "PUT", body, 201)
-    request(base + "/manifests/v1", "writer", "PUT", manifest, 201)
+        request(
+            location + sep + "digest=" + key,
+            "writer",
+            "PUT",
+            body,
+            201,
+            timeout=timeout,
+        )
+    request(base + "/manifests/v1", "writer", "PUT", manifest, 201, timeout=timeout)
 
 
 def engines(host, alias, expected):

@@ -57,3 +57,9 @@ cluster-persisted:
 	python3 scripts/check_cluster.py --persisted
 cluster-down:
 	python3 scripts/cluster.py down
+
+.PHONY: bench
+BENCH_OUT ?= results/matrix
+bench: image
+	GOOS=linux CGO_ENABLED=0 go build -trimpath -o .work/bench ./cmd/bench
+	python3 scripts/matrix.py --out "$(BENCH_OUT)" $(BENCH_ARGS)
