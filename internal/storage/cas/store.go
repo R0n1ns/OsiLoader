@@ -3,6 +3,7 @@
 package cas
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 	"osiServ/internal/domain"
@@ -32,6 +34,7 @@ type Store struct {
 	index                  Index
 	mu                     sync.Mutex
 	evictions, corruptions uint64
+	lru                    list.List
 	entries                map[digest.Digest]*entry
 	limit, used, reserved  int64
 }
@@ -100,6 +103,16 @@ func OpenWithQuota(root string, index Index, limit int64) (*Store, error) {
 	}
 	if err = index.Reconcile(inventory); err != nil {
 		return nil, err
+	}
+	keys, err := index.Oldest()
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range keys {
+		item := s.entries[d]
+		if item != nil {
+			item.position = s.lru.PushBack(d)
+		}
 	}
 	if err = s.reserve(0); err != nil {
 		return nil, err
@@ -187,12 +200,12 @@ func (s *Store) Put(ctx context.Context, d digest.Digest, size int64, src io.Rea
 		return err
 	}
 	// A concurrent writer may already have published this immutable blob.
-	// Replacing it can break readers on Windows. Repair only the index.
+	// Replacing it can break readers on Windows. Reuse the published file.
 	if info, statErr := os.Lstat(p); statErr == nil {
 		if item := s.entries[d]; item == nil || item.damaged || !info.Mode().IsRegular() || info.Size() != n {
 			return ErrIntegrity
 		}
-		return s.index.Record(d, n)
+		return nil
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return statErr
 	}
@@ -204,8 +217,33 @@ func (s *Store) Put(ctx context.Context, d digest.Digest, size int64, src io.Rea
 	}
 	if prev := s.entries[d]; prev != nil {
 		s.used -= prev.size
+		s.lru.Remove(prev.position)
 	}
-	s.entries[d] = &entry{size: n}
+	item := &entry{size: n, position: s.lru.PushBack(d)}
+	s.entries[d] = item
 	s.used += n
-	return s.index.Record(d, n)
+	if err = s.index.Record(d, n); err != nil {
+		// Preserve quota accounting if the unindexed file cannot be removed.
+		item.damaged = true
+		return errors.Join(err, s.remove(d))
+	}
+	return nil
+}
+
+// FlushAccess saves the latest in-memory access times in one transaction on orderly shutdown.
+func (s *Store) FlushAccess(index interface {
+	Touch(map[digest.Digest]time.Time) error
+}) error {
+	s.mu.Lock()
+	touched := make(map[digest.Digest]time.Time)
+	for d, item := range s.entries {
+		if !item.accessed.IsZero() && !item.damaged {
+			touched[d] = item.accessed
+		}
+	}
+	s.mu.Unlock()
+	if len(touched) == 0 {
+		return nil
+	}
+	return index.Touch(touched)
 }

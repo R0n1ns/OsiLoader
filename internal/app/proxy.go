@@ -85,6 +85,7 @@ func runProxy(ctx context.Context, admin net.Listener, c config.Config, log *slo
 	if err != nil {
 		return err
 	}
+	defer func() { err = errors.Join(err, store.FlushAccess(index)) }()
 	ln, err := tls.Listen("tcp", p.Listen, cfg)
 	if err != nil {
 		return err

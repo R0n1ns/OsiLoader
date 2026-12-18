@@ -9,7 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/opencontainers/go-digest"
@@ -21,7 +21,9 @@ const blobs = "blobs"
 
 type Index struct {
 	db             *bolt.DB
-	proofsDisabled atomic.Bool
+	proofMu        sync.RWMutex
+	proofsDisabled bool
+	nextProofSweep time.Time
 }
 
 func Open(root string) (*Index, error) {
@@ -34,7 +36,10 @@ func Open(root string) (*Index, error) {
 	}
 	err = db.Update(func(tx *bolt.Tx) error {
 		_, err := tx.CreateBucketIfNotExists([]byte(blobs))
-		return err
+		if err != nil {
+			return err
+		}
+		return beginProofSession(tx)
 	})
 	if err != nil {
 		return nil, errors.Join(err, db.Close())
@@ -42,7 +47,17 @@ func Open(root string) (*Index, error) {
 	return &Index{db: db}, nil
 }
 
-func (i *Index) Close() error { return i.db.Close() }
+func (i *Index) Close() error {
+	i.proofMu.Lock()
+	defer i.proofMu.Unlock()
+	var err error
+	if !i.proofsDisabled {
+		err = i.db.Update(func(tx *bolt.Tx) error {
+			return tx.Bucket([]byte(proofState)).Put([]byte("clean"), []byte{1})
+		})
+	}
+	return errors.Join(err, i.db.Close())
+}
 
 type Blob struct {
 	Size     int64
@@ -154,6 +169,31 @@ func (i *Index) Reconcile(inv map[digest.Digest]int64) error {
 		for d, n := range inv {
 			if err := record(b, d, n, false); err != nil {
 				return err
+			}
+		}
+		return nil
+	})
+}
+
+// Touch persists batched access times without changing membership or recreating removed records.
+func (i *Index) Touch(times map[digest.Digest]time.Time) error {
+	return i.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte(blobs))
+		for d, t := range times {
+			key := []byte(d)
+			raw := b.Get(key)
+			if raw == nil {
+				continue
+			}
+			old, err := decode(raw)
+			if err != nil {
+				return err
+			}
+			if t.After(old.Accessed) {
+				next := binary.BigEndian.AppendUint64(slices.Clone(raw[:16]), uint64(t.UnixNano()))
+				if err = b.Put(key, next); err != nil {
+					return err
+				}
 			}
 		}
 		return nil

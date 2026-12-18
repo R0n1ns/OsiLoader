@@ -124,16 +124,20 @@ func TestEnginePull(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Keep allocated ports reserved until all nodes have their addresses.
+	var reservations []net.Listener
+	t.Cleanup(func() {
+		for _, l := range reservations {
+			_ = l.Close()
+		}
+	})
 	addr := func() string {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
-		s := l.Addr().String()
-		if err = l.Close(); err != nil {
-			t.Fatal(err)
-		}
-		return s
+		reservations = append(reservations, l)
+		return l.Addr().String()
 	}
 	var c config.Config
 	c.Admin.Listen = addr()
@@ -177,6 +181,12 @@ func TestEnginePull(t *testing.T) {
 			nodes = append(nodes, node)
 		}
 	}
+	for _, l := range reservations {
+		if err := l.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reservations = nil
 	start := func(nodes []config.Config) func() {
 		var stops []func()
 		stopAll := func() {

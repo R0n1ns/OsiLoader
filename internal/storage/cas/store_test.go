@@ -77,11 +77,20 @@ func TestRecovery(t *testing.T) {
 	if err = s.Put(t.Context(), d, 3, strings.NewReader("abc")); err != nil {
 		t.Fatal(err)
 	}
+	// Model abandonment before rename and a crash after rename before Record.
+	orphan := filepath.Join(root, "tmp", "blob-interrupted")
+	if err = os.WriteFile(orphan, []byte("partial"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	clear(idx)
 	idx[digest.FromString("missing")] = 42
 	if _, err = Open(root, idx); err != nil || len(idx) != 1 || idx[d] != 3 {
 		t.Fatal(err, idx)
 	}
+	if _, err = os.Stat(orphan); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+
 	p, err := s.path(d)
 	if err != nil {
 		t.Fatal(err)

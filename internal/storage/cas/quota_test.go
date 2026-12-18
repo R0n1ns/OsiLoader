@@ -6,7 +6,9 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 )
@@ -48,12 +50,9 @@ func TestQuota(t *testing.T) {
 	check(put("123456"))
 	d := digest.FromString("123456")
 	idx.badWrite = true
-	if _, e = s.Read(d); !errors.Is(e, io.ErrClosedPipe) {
-		t.Fatal(e)
-	}
-	idx.badWrite = false
 	f, e := s.Read(d)
 	check(e)
+	idx.badWrite = false
 	if e = s.Delete(d); !errors.Is(e, ErrBusy) {
 		t.Fatal(e)
 	}
@@ -76,9 +75,7 @@ func TestQuota(t *testing.T) {
 	check(f.Close())
 	check(f.Close())
 	idx.badList = true
-	if e = put("x"); !errors.Is(e, io.ErrClosedPipe) {
-		t.Fatal(e)
-	}
+	check(put("x"))
 	if _, e = OpenWithQuota(root, idx, 5); !errors.Is(e, io.ErrClosedPipe) {
 		t.Fatal(e)
 	}
@@ -158,5 +155,150 @@ func TestReservation(t *testing.T) {
 	}
 	if e = <-done; !errors.Is(e, ErrIntegrity) || s.reserved != 0 {
 		t.Fatal(e)
+	}
+}
+
+func TestRecordFailureAfterRename(t *testing.T) {
+	root := t.TempDir()
+	idx := &faultIndex{memoryIndex: memoryIndex{}, badWrite: true}
+	s, err := Open(root, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := digest.FromString("test")
+	if err = s.Put(t.Context(), d, 4, strings.NewReader("test")); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatal(err)
+	}
+	if _, err = s.Read(d); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if used, _, _ := s.Stats(); used != 0 || s.reserved != 0 {
+		t.Fatal(used, s.reserved)
+	}
+	idx.badWrite = false
+	reopened, err := Open(root, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(idx.memoryIndex) != 0 {
+		t.Fatal(idx.memoryIndex)
+	}
+	if err = reopened.Put(t.Context(), d, 4, strings.NewReader("test")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConcurrentScrubAndEviction(t *testing.T) {
+	s, err := OpenWithQuota(t.TempDir(), memoryIndex{}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(data string) digest.Digest {
+		d := digest.FromString(data)
+		if e := s.Put(t.Context(), d, int64(len(data)), strings.NewReader(data)); e != nil {
+			t.Error(e)
+		}
+		return d
+	}
+	pinned := put("one")
+	put("other")
+	f, err := s.Read(pinned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := f.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err = os.WriteFile(f.Name(), []byte("bad"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var group sync.WaitGroup
+	group.Go(func() {
+		if err := s.Scrub(t.Context()); err != nil {
+			t.Error(err)
+		}
+	})
+	fresh := digest.FromString("new!")
+	var evictionErr error
+	group.Go(func() {
+		evictionErr = s.Put(t.Context(), fresh, 4, strings.NewReader("new!"))
+	})
+	group.Wait()
+	// Scrub may temporarily pin the only eviction candidate. The same
+	// operation must succeed after Scrub releases that pin.
+	if errors.Is(evictionErr, ErrQuota) {
+		evictionErr = s.Put(t.Context(), fresh, 4, strings.NewReader("new!"))
+	}
+	if evictionErr != nil {
+		t.Fatal(evictionErr)
+	}
+	if _, err = s.Read(pinned); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if err = f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	nf, err := s.Read(fresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := nf.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	raw, err := io.ReadAll(nf)
+	if err != nil || string(raw) != "new!" {
+		t.Fatal(string(raw), err)
+	}
+	if used, _, _ := s.Stats(); used != 4 {
+		t.Fatal(used)
+	}
+}
+
+type saveTouches func(map[digest.Digest]time.Time) error
+
+func (f saveTouches) Touch(times map[digest.Digest]time.Time) error { return f(times) }
+
+func TestFlushAccessSkipsUntouchedAndEvicted(t *testing.T) {
+	s, err := Open(t.TempDir(), memoryIndex{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keep, remove := digest.FromString("keep"), digest.FromString("drop")
+	for _, body := range []string{"keep", "drop"} {
+		if err = s.Put(t.Context(), digest.FromString(body), 4, strings.NewReader(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = s.Scrub(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	flush := saveTouches(func(map[digest.Digest]time.Time) error { t.Fatal("scrub recorded access"); return nil })
+	if err = s.FlushAccess(flush); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []digest.Digest{keep, remove} {
+		f, e := s.Read(d)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = f.Close(); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if err = s.Delete(remove); err != nil {
+		t.Fatal(err)
+	}
+	flush = func(times map[digest.Digest]time.Time) error {
+		if len(times) != 1 || times[keep].IsZero() {
+			t.Fatal(times)
+		}
+		return io.ErrClosedPipe
+	}
+	if err = s.FlushAccess(flush); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatal(err)
 	}
 }

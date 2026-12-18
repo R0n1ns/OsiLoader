@@ -30,6 +30,7 @@ type Metrics struct {
 	requests, downloads      *p.HistogramVec
 	cache, in, out, failures *p.CounterVec
 	digest                   p.Counter
+	interrupted              *p.CounterVec
 }
 
 func New() *Metrics {
@@ -45,13 +46,14 @@ func New() *Metrics {
 		return v
 	}
 	m := &Metrics{reg: r,
-		requests:  durations("request_seconds", "Registry API request duration.", "status"),
-		downloads: durations("download_seconds", "Duration of each blob download attempt.", "source"),
-		cache:     count("cache_requests_total", "Local CAS lookups for client blob GET.", "result"),
-		in:        count("received_bytes_total", "Blob body bytes read including failed transfers.", "source"),
-		out:       count("sent_bytes_total", "Blob body bytes sent.", "destination"),
-		failures:  count("download_errors_total", "Failed blob download attempts.", "source"),
-		digest:    p.NewCounter(p.CounterOpts{Name: "osiserv_integrity_errors_total", Help: "Blob transfer digest or length mismatches."}),
+		requests:    durations("request_seconds", "Registry API request duration.", "status"),
+		downloads:   durations("download_seconds", "Duration of each blob download attempt.", "source"),
+		cache:       count("cache_requests_total", "Local CAS lookups for client blob GET.", "result"),
+		in:          count("received_bytes_total", "Blob body bytes read including failed transfers.", "source"),
+		interrupted: count("interrupted_responses_total", "Blob responses interrupted by a write error.", "destination"),
+		out:         count("sent_bytes_total", "Blob body bytes sent.", "destination"),
+		failures:    count("download_errors_total", "Failed blob download attempts.", "source"),
+		digest:      p.NewCounter(p.CounterOpts{Name: "osiserv_integrity_errors_total", Help: "Blob transfer digest or length mismatches."}),
 	}
 	r.MustRegister(m.digest, collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	for _, src := range []Source{Registry, Peer} {
@@ -137,21 +139,33 @@ func (w *response) Write(b []byte) (int, error) {
 func (w *response) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // streamWriter bounds each blocked write while allowing long responses that progress.
-type streamWriter struct{ http.ResponseWriter }
+type streamWriter struct {
+	http.ResponseWriter
+	timeout time.Duration
+	failed  bool
+}
 
-func (w streamWriter) Write(b []byte) (int, error) {
+func (w *streamWriter) Write(b []byte) (int, error) {
 	controller := http.NewResponseController(w.ResponseWriter)
-	err := controller.SetWriteDeadline(time.Now().Add(30 * time.Second))
+	err := controller.SetWriteDeadline(time.Now().Add(w.timeout))
 	if err != nil && !errors.Is(err, http.ErrNotSupported) {
+		w.failed = true
 		return 0, err
 	}
-	return w.ResponseWriter.Write(b)
+	n, err := w.ResponseWriter.Write(b)
+	w.failed = w.failed || err != nil
+	return n, err
 }
 
 func (m *Metrics) Send(w http.ResponseWriter, r *http.Request, f io.ReadSeeker, toPeer bool) {
 	controller := http.NewResponseController(w)
 	defer func() { _ = controller.SetWriteDeadline(time.Time{}) }()
-	w = streamWriter{w}
+	timeout := 2 * time.Minute
+	if toPeer {
+		timeout = 30 * time.Second
+	}
+	stream := &streamWriter{ResponseWriter: w, timeout: timeout}
+	w = stream
 	if m == nil {
 		http.ServeContent(w, r, "", time.Time{}, f)
 		return
@@ -162,6 +176,9 @@ func (m *Metrics) Send(w http.ResponseWriter, r *http.Request, f io.ReadSeeker, 
 	}
 	rec := &response{ResponseWriter: w}
 	http.ServeContent(rec, r, "", time.Time{}, f)
+	if stream.failed {
+		m.interrupted.WithLabelValues(dst).Inc()
+	}
 	if rec.code == 200 || rec.code == 206 {
 		m.out.WithLabelValues(dst).Add(float64(rec.n))
 	}

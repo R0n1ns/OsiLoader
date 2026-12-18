@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMetrics(t *testing.T) {
@@ -86,5 +87,44 @@ func BenchmarkRequest(b *testing.B) {
 				h.ServeHTTP(httptest.NewRecorder(), r)
 			}
 		})
+	}
+}
+
+type failedWrite struct {
+	*httptest.ResponseRecorder
+	deadline      time.Time
+	writeDeadline time.Time
+}
+
+func (w *failedWrite) SetWriteDeadline(deadline time.Time) error {
+	w.deadline = deadline
+	return nil
+}
+
+func (w *failedWrite) Write([]byte) (int, error) {
+	w.writeDeadline = w.deadline
+	return 0, io.ErrClosedPipe
+}
+
+func TestInterruptedResponses(t *testing.T) {
+	m := New()
+	r := httptest.NewRequest("GET", "/v2/test", nil)
+	for _, tc := range []struct {
+		peer    bool
+		timeout time.Duration
+	}{{false, 2 * time.Minute}, {true, 30 * time.Second}} {
+		w := &failedWrite{ResponseRecorder: httptest.NewRecorder()}
+		start := time.Now()
+		m.Send(w, r, strings.NewReader("blob"), tc.peer)
+		if !w.deadline.IsZero() || w.writeDeadline.Before(start.Add(tc.timeout)) || w.writeDeadline.After(time.Now().Add(tc.timeout)) {
+			t.Fatal("incorrect stream deadline", w.deadline, w.writeDeadline, tc.timeout)
+		}
+	}
+	w := httptest.NewRecorder()
+	m.Handler().ServeHTTP(w, r)
+	for _, dst := range []string{"client", "peer"} {
+		if !strings.Contains(w.Body.String(), fmt.Sprintf("osiserv_interrupted_responses_total{destination=%q} 1", dst)) {
+			t.Fatalf("interrupted %s response was not counted", dst)
+		}
 	}
 }

@@ -20,7 +20,7 @@ docker run --rm --network none --tmpfs /cas-test:size=1m -e OSISERV_TEST_TMPFS=1
   golang:1.27.5 go test -mod=vendor -race -v ./internal/storage/...
 ```
 
-Убедитесь, что TestFullDisk прошёл без SKIP. При попытке записать 2 MiB ожидается ENOSPC, пустой tmp и отсутствие записи в индексе. TestRestartAfterRename воспроизводит состояние диска после публикации файла без соответствующей транзакции. TestAtomicSnapshot проверяет откат при невалидном снимке.
+Убедитесь, что TestFullDisk прошёл без SKIP. При попытке записать 2 MiB ожидается ENOSPC, пустой tmp и отсутствие записи в индексе. TestRecovery проверяет остаток временного файла и слой после rename без записи индекса. TestRecordFailureAfterRename проверяет откат при ошибке фиксации индекса. TestAtomicSnapshot проверяет откат при невалидном снимке.
 
 ## Клиент registry
 
