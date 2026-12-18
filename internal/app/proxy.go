@@ -65,6 +65,24 @@ func runProxy(ctx context.Context, admin net.Listener, c config.Config, log *slo
 		return err
 	}
 	defer client.CloseIdleConnections()
+	var mirrorClient *registry.Client
+	if p.DockerMirror != nil {
+		mirrorClient, err = registry.New(map[string]registry.Upstream{
+			"hub": {
+				Endpoint:   "https://registry-1.docker.io",
+				TokenHosts: []string{"auth.docker.io"},
+				BlobHosts: []string{
+					"production.cloudflare.docker.com",
+					"production.cloudfront.docker.com",
+					"docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com",
+				},
+			},
+		})
+		if err != nil {
+			return err
+		}
+		defer mirrorClient.CloseIdleConnections()
+	}
 	index, err := metadata.Open(p.Storage)
 	if err != nil {
 		return err
@@ -89,6 +107,15 @@ func runProxy(ctx context.Context, admin net.Listener, c config.Config, log *slo
 	ln, err := tls.Listen("tcp", p.Listen, cfg)
 	if err != nil {
 		return err
+	}
+	defer func() { _ = ln.Close() }()
+	var mirror net.Listener
+	if mirrorClient != nil {
+		mirror, err = tls.Listen("tcp", p.DockerMirror.Listen, cfg)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = mirror.Close() }()
 	}
 	downloads := download.NewWithLimits(p.MaxConcurrent, p.MaxQueued, p.MaxSubscribers)
 	defer downloads.Close()
@@ -131,7 +158,6 @@ func runProxy(ctx context.Context, admin net.Listener, c config.Config, log *slo
 	if c.Peer != nil {
 		node, e := peer.New(c.Node.ID, *c.Peer, cluster, store)
 		if e != nil {
-			_ = ln.Close()
 			return e
 		}
 		node.Metrics = m
@@ -149,24 +175,48 @@ func runProxy(ctx context.Context, admin net.Listener, c config.Config, log *slo
 			err = errors.Join(err, node.Shutdown(stop), <-served)
 		}()
 	}
-	srv := &http.Server{Handler: m.Wrap(log.With("node", c.Node.ID), handler),
-		ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32768}
+	log = log.With("node", c.Node.ID)
+	start := func(listener net.Listener, handler api.Handler, mode string) <-chan error {
+		done := make(chan error, 1)
+		endpointLog := log.With("mode", mode)
+		go func() {
+			defer cancel()
+			done <- serveRegistry(ctx, listener, m.Wrap(endpointLog, handler), c.ShutdownTimeout, endpointLog)
+		}()
+		return done
+	}
+	done := start(ln, handler, "explicit")
+	var mirrorDone <-chan error
+	if mirror != nil {
+		mirrorDone = start(mirror, handler.DockerHubMirror(mirrorClient, p.DockerMirror.Repositories), "docker_mirror")
+	}
+	adminErr := serve(ctx, admin, c.ShutdownTimeout, log, m.Handler())
+	cancel()
+	err = errors.Join(adminErr, <-done)
+	if mirrorDone != nil {
+		err = errors.Join(err, <-mirrorDone)
+	}
+	return err
+}
+
+func serveRegistry(ctx context.Context, ln net.Listener, handler http.Handler, timeout time.Duration, log *slog.Logger) error {
+	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32768}
 	done := make(chan error, 1)
-	go func() {
-		err := srv.Serve(ln)
-		cancel()
-		done <- err
-	}()
+	go func() { done <- srv.Serve(ln) }()
 	log.Info("registry listening", "address", ln.Addr().String())
-	adminErr := serve(ctx, admin, c.ShutdownTimeout, log.With("node", c.Node.ID), m.Handler())
-	shutdown, stop := context.WithTimeout(context.Background(), c.ShutdownTimeout)
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+	}
+	shutdown, stop := context.WithTimeout(context.Background(), timeout)
 	defer stop()
-	err = srv.Shutdown(shutdown)
+	err := srv.Shutdown(shutdown)
 	if err != nil {
 		err = errors.Join(err, srv.Close())
 	}
 	if result := <-done; !errors.Is(result, http.ErrServerClosed) {
 		err = errors.Join(err, result)
 	}
-	return errors.Join(err, adminErr)
+	return err
 }

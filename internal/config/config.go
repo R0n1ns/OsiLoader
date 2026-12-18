@@ -6,9 +6,11 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
+	"osiServ/internal/domain"
 	"osiServ/internal/gossip"
 	"osiServ/internal/peer"
 )
@@ -22,6 +24,7 @@ type Registry struct {
 }
 
 type Proxy struct {
+	DockerMirror   *DockerMirror       `yaml:"docker_mirror"`
 	QuotaBytes     int64               `yaml:"quota_bytes"`
 	MaxQueued      int                 `yaml:"max_queued"`
 	MaxSubscribers int                 `yaml:"max_subscribers"`
@@ -33,6 +36,26 @@ type Proxy struct {
 	ACLFile        string              `yaml:"acl_file"`
 	Storage        string              `yaml:"storage"`
 	Registries     map[string]Registry `yaml:"registries"`
+}
+
+type DockerMirror struct {
+	Listen       string   `yaml:"listen"`
+	Repositories []string `yaml:"repositories"`
+}
+
+func (m DockerMirror) valid(proxy, admin netip.AddrPort) bool {
+	addr, err := netip.ParseAddrPort(m.Listen)
+	if err != nil || addr.Port() == 0 || addr == proxy || addr == admin || len(m.Repositories) == 0 {
+		return false
+	}
+	for _, name := range m.Repositories {
+		image, ok := strings.CutPrefix(name, "library/")
+		ref, err := domain.ParseReference("hub/" + name)
+		if !ok || strings.Contains(image, "/") || err != nil || ref.Path != name {
+			return false
+		}
+	}
+	return true
 }
 
 type Config struct {
@@ -66,8 +89,8 @@ func Load(path string) (Config, error) {
 	if c.Node.ID == "" || c.ShutdownTimeout <= 0 {
 		return c, fmt.Errorf("node.id and positive shutdown_timeout required")
 	}
-	addr, err := netip.ParseAddrPort(c.Admin.Listen)
-	if err != nil || addr.Port() == 0 {
+	admin, err := netip.ParseAddrPort(c.Admin.Listen)
+	if err != nil || admin.Port() == 0 {
 		return c, fmt.Errorf("admin.listen requires IP and nonzero port")
 	}
 	if c.Peer != nil && (c.Proxy == nil || c.Gossip == nil) {
@@ -80,6 +103,9 @@ func Load(path string) (Config, error) {
 		addr, err := netip.ParseAddrPort(p.Listen)
 		if err != nil || addr.Port() == 0 || p.CertFile == "" || p.KeyFile == "" || p.UsersFile == "" || p.ACLFile == "" || p.Storage == "" || len(p.Registries) == 0 {
 			return c, fmt.Errorf("incomplete proxy configuration")
+		}
+		if p.DockerMirror != nil && !p.DockerMirror.valid(addr, admin) {
+			return c, fmt.Errorf("docker_mirror requires a separate listener and exact library repositories")
 		}
 	}
 	return c, nil

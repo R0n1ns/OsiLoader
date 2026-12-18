@@ -132,6 +132,11 @@ func (a *Access) CheckBlob(ctx context.Context, user string, repo domain.Reposit
 	if !a.Allowed(user, repo) {
 		return 0, ErrDenied
 	}
+	return VerifyBlob(ctx, repo, d, src)
+}
+
+// VerifyBlob requires the caller to have already authorized the repository.
+func VerifyBlob(ctx context.Context, repo domain.Repository, d digest.Digest, src Source) (int64, error) {
 	if _, err := domain.ParseDigest(d.String()); err != nil {
 		return 0, err
 	}

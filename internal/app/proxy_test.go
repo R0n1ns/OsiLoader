@@ -94,9 +94,38 @@ func TestProxy(t *testing.T) {
 			t.Fatal("invalid credentials or CA")
 		}
 	}
-	for range 2 {
+	// A conflict on the optional listener must fail startup and release the
+	// explicit and admin listeners as well as the cache index.
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = occupied.Close() }()
+	c.Admin.Listen = address(t)
+	p.Listen = address(t)
+	p.DockerMirror = &config.DockerMirror{Listen: occupied.Addr().String(), Repositories: []string{"library/alpine"}}
+	startup, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	if err := Run(startup, c, slog.Default()); err == nil {
+		t.Fatal("proxy started with an occupied mirror listener")
+	}
+	for _, addr := range []string{c.Admin.Listen, p.Listen} {
+		reopened, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Fatal("listener leaked", addr, err)
+		}
+		if err = reopened.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for run := range 2 {
 		c.Admin.Listen = address(t)
 		p.Listen = address(t)
+		if run == 0 {
+			p.DockerMirror.Listen = address(t)
+		} else {
+			p.DockerMirror = nil
+		}
 		ctx, cancel := context.WithCancel(t.Context())
 		t.Cleanup(cancel)
 		done := make(chan error, 1)
@@ -129,6 +158,19 @@ func TestProxy(t *testing.T) {
 		}
 		if err = resp.Body.Close(); err != nil {
 			t.Fatal(err)
+		}
+		if p.DockerMirror != nil {
+			check, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+p.DockerMirror.Listen+"/v2/", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mirrored, err := client.Do(check)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = mirrored.Body.Close(); err != nil || mirrored.StatusCode != http.StatusOK {
+				t.Fatal(mirrored.StatusCode, err)
+			}
 		}
 		client.CloseIdleConnections()
 		cancel()

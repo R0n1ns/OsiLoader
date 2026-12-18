@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -41,6 +42,16 @@ type Handler struct {
 	Source    Source
 	Store     *cas.Store
 	Downloads *download.Manager
+	mirror    []string
+}
+
+// DockerHubMirror shares verified content and download limits with the explicit
+// proxy. It uses only an anonymous source and fresh upstream proof of access.
+func (h Handler) DockerHubMirror(source Source, repositories []string) Handler {
+	h.Access, h.Proofs = nil, nil
+	h.Source = source
+	h.mirror = append([]string{}, repositories...)
+	return h
 }
 
 func fail(w http.ResponseWriter, status int, code string) {
@@ -49,7 +60,7 @@ func fail(w http.ResponseWriter, status int, code string) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"errors": []map[string]string{{"code": code, "message": http.StatusText(status)}}})
 }
 
-func upstreamError(w http.ResponseWriter, err error, unknown string) {
+func (h Handler) upstreamError(w http.ResponseWriter, err error, unknown string) {
 	switch {
 	case errors.Is(err, download.ErrBusy):
 		w.Header().Set("Retry-After", "1")
@@ -58,7 +69,8 @@ func upstreamError(w http.ResponseWriter, err error, unknown string) {
 		fail(w, 507, "UNKNOWN")
 	case errors.Is(err, upstream.StatusError(404)):
 		fail(w, 404, unknown)
-	case errors.Is(err, auth.ErrDenied), errors.Is(err, upstream.StatusError(403)):
+	case errors.Is(err, auth.ErrDenied), errors.Is(err, upstream.StatusError(403)),
+		h.mirror != nil && errors.Is(err, upstream.StatusError(401)):
 		fail(w, 403, "DENIED")
 	case errors.Is(err, upstream.StatusError(429)):
 		fail(w, 429, "TOOMANYREQUESTS")
@@ -69,10 +81,17 @@ func upstreamError(w http.ResponseWriter, err error, unknown string) {
 
 func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Docker-Distribution-Api-Version", "registry/2.0")
-	user, ok := h.Access.Authenticate(r)
-	if !ok {
-		w.Header().Set("WWW-Authenticate", `Basic realm="osiServ"`)
-		fail(w, 401, "UNAUTHORIZED")
+	var user string
+	if h.mirror == nil {
+		var ok bool
+		user, ok = h.Access.Authenticate(r)
+		if !ok {
+			w.Header().Set("WWW-Authenticate", `Basic realm="osiServ"`)
+			fail(w, 401, "UNAUTHORIZED")
+			return
+		}
+	} else if r.TLS == nil {
+		fail(w, 403, "DENIED")
 		return
 	}
 	if r.Method != "GET" && r.Method != "HEAD" {
@@ -100,12 +119,22 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name, kind, value := path[:sep], path[sep+1:last], path[last+1:]
+	if h.mirror != nil {
+		if !strings.Contains(name, "/") {
+			name = "library/" + name
+		}
+		if !slices.Contains(h.mirror, name) {
+			fail(w, 403, "DENIED")
+			return
+		}
+		name = "hub/" + name
+	}
 	ref, err := domain.ParseReference(name)
 	if err != nil || ref.Alias+"/"+ref.Path != name {
 		fail(w, 400, "NAME_INVALID")
 		return
 	}
-	if !h.Access.Allowed(user, ref.Repository) {
+	if h.mirror == nil && !h.Access.Allowed(user, ref.Repository) {
 		fail(w, 403, "DENIED")
 		return
 	}
@@ -127,7 +156,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail(w, 400, "DIGEST_INVALID")
 			return
 		}
-		h.blob(w, r, user, ref.Repository, d)
+		h.blob(w, r, ref.Repository, d)
 	default:
 		fail(w, 404, "NAME_UNKNOWN")
 	}
@@ -150,7 +179,7 @@ func (h Handler) manifest(w http.ResponseWriter, r *http.Request, ref domain.Ref
 		}
 	}
 	if err != nil {
-		upstreamError(w, err, "MANIFEST_UNKNOWN")
+		h.upstreamError(w, err, "MANIFEST_UNKNOWN")
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -185,8 +214,8 @@ func (h Handler) manifest(w http.ResponseWriter, r *http.Request, ref domain.Ref
 	}
 }
 
-func (h Handler) blob(w http.ResponseWriter, r *http.Request, user string, repo domain.Repository, d digest.Digest) {
-	size, err := h.Access.CheckBlob(r.Context(), user, repo, d, h.Source)
+func (h Handler) blob(w http.ResponseWriter, r *http.Request, repo domain.Repository, d digest.Digest) {
+	size, err := auth.VerifyBlob(r.Context(), repo, d, h.Source)
 	key := "blob/" + d.String()
 	if err != nil {
 		if value := h.fallback(repo, key, err); value != nil {
@@ -199,7 +228,7 @@ func (h Handler) blob(w http.ResponseWriter, r *http.Request, user string, repo 
 		}
 	}
 	if err != nil {
-		upstreamError(w, err, "BLOB_UNKNOWN")
+		h.upstreamError(w, err, "BLOB_UNKNOWN")
 		return
 	}
 	if size < 0 {
@@ -221,7 +250,7 @@ func (h Handler) blob(w http.ResponseWriter, r *http.Request, user string, repo 
 			return h.fetch(ctx, repo, d, size)
 		})
 		if err != nil {
-			upstreamError(w, err, "BLOB_UNKNOWN")
+			h.upstreamError(w, err, "BLOB_UNKNOWN")
 			return
 		}
 		file, err = h.Store.Read(d)

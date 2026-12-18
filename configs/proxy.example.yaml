@@ -14,6 +14,9 @@ proxy:
   users_file: secrets/users.htpasswd
   acl_file: configs/acl.example.yaml
   storage: data/node-01
+  # docker_mirror:
+  #   listen: "127.0.0.1:5001"
+  #   repositories: [library/alpine]
   registries:
     hub:
       endpoint: https://registry-1.docker.io

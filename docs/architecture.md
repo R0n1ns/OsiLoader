@@ -32,6 +32,7 @@ cmd/osiserv запускает internal/app. Здесь собираются з�
 | Канал | Адрес по умолчанию | Назначение |
 |---|---|---|
 | Клиентский HTTPS | 5000 TCP | OCI pull |
+| Docker Hub mirror HTTPS | выделенный порт, например 5001 TCP | Pull публичных образов из списка |
 | P2P HTTP/2 mTLS | 7443 TCP | Проверенные объекты и инвентарь |
 | memberlist | 7946 TCP и UDP | Membership и объявления |
 | Административный HTTP | 9090 TCP | /healthz, /readyz, /metrics в изолированной сети |
@@ -41,6 +42,8 @@ cmd/osiserv запускает internal/app. Здесь собираются з�
 Реализовать [OCI Distribution](https://github.com/opencontainers/distribution-spec/blob/main/spec.md). GET /v2/ возвращает challenge Basic или успех. GET и HEAD /v2/{alias}/{repository}/manifests/{tag-or-digest} и /v2/{alias}/{repository}/blobs/{digest} проверяют права и возвращают Content-Type, Content-Length и Docker-Content-Digest. HEAD без тела. Для blob поддержать Range, 206 и 416. Ошибки в JSON OCI, в том числе 401, 403, 404 и 405.
 
 Первый компонент имени выбирает заданный в конфигурации upstream. hub/library/nginx отображается на registry-1.docker.io/library/nginx, corp/team/app на registry.company.local/team/app. Произвольные хосты запрещены. Клиент upstream поддерживает [Basic и Bearer](https://docs.docker.com/reference/api/registry/auth/), переиспользует соединения, ограничивает таймауты и обновляет токены по registry, учётной записи и scope. Не переносить credentials на посторонние хосты при перенаправлениях.
+
+Опциональный Docker Hub mirror обслуживает выделенный HTTPS-порт. Имя library/alpine отображается в hub/library/alpine внутри прокси. Допуск определяется точным списком публичных образов Docker Official Images и свежим ответом Docker Hub на анонимный запрос. Зеркало использует собственный клиент upstream, общий CAS и менеджер загрузок. [Настройка и ограничения](docker-mirror.md)
 
 Тег разрешается заново через upstream. При недоступности вернуть ошибку. Неизменяемые объекты по digest разрешены из проверенного кеша. Сохранять исходные байты, Accept и тип манифеста. Поддержать OCI Manifest и [Image Index](https://github.com/opencontainers/image-spec/blob/main/image-index.md), Docker Schema 2 и Manifest List. Платформу выбирает движок.
 
