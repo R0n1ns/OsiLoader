@@ -183,6 +183,43 @@ func TestFailures(t *testing.T) {
 	}
 }
 
+func TestTLSFailureAndOffline(t *testing.T) {
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v2/app/manifests/"+digest.FromString("manifest").String() {
+			t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL.Path)
+		}
+		_, _ = io.WriteString(w, "manifest")
+	}))
+	defer s.Close()
+	u := upstream(s)
+	r := domain.Reference{Repository: ref("app").Repository, Digest: digest.FromString("manifest")}
+	resp, err := testClient(t, u).Manifest(t.Context(), r, "", false)
+	if body(t, resp, err) != "manifest" {
+		t.Fatal("wrong manifest body")
+	}
+
+	untrusted := u
+	untrusted.Roots = x509.NewCertPool()
+	resp, err = testClient(t, untrusted).Manifest(t.Context(), r, "", false)
+	if resp != nil {
+		_ = resp.Body.Close()
+		t.Fatal("untrusted certificate accepted")
+	}
+	if !errors.Is(err, ErrUpstream) || errors.Is(err, ErrOffline) {
+		t.Fatalf("certificate failure classified as %v", err)
+	}
+
+	s.Close()
+	resp, err = testClient(t, u).Manifest(t.Context(), r, "", false)
+	if resp != nil {
+		_ = resp.Body.Close()
+		t.Fatal("stopped registry returned a manifest")
+	}
+	if !errors.Is(err, ErrOffline) {
+		t.Fatalf("offline registry classified as %v", err)
+	}
+}
+
 func BenchmarkReuse(b *testing.B) {
 	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) }))
 	defer s.Close()
