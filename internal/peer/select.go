@@ -13,10 +13,20 @@ import (
 	"osiServ/internal/storage/cas"
 )
 
+const (
+	minRateBlob    = 64 << 10
+	minRateSamples = 2
+	sampleLifetime = 2 * time.Minute
+	cooldown       = 30 * time.Second
+)
+
 type stats struct {
-	active  int
-	until   time.Time
-	latency time.Duration
+	session        string
+	active         int
+	until, updated time.Time
+	latency        time.Duration
+	rate           float64
+	samples        int
 }
 
 type selector struct {
@@ -24,73 +34,128 @@ type selector struct {
 	peers map[string]*stats
 }
 
-func (s *selector) reserve(candidates []string, skip string) string {
+type reservation struct{ id, session string }
+
+func (p *stats) clearEstimate() {
+	p.latency, p.rate, p.samples, p.updated = 0, 0, 0, time.Time{}
+}
+
+func (s *selector) reserve(candidates []string, skip string, size int64, sessionOf func(string) (string, bool)) reservation {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var best *stats
-	var name string
+	var chosen reservation
+	now := time.Now()
 	rand.Shuffle(len(candidates), func(i, j int) { candidates[i], candidates[j] = candidates[j], candidates[i] })
 	for _, id := range candidates {
 		p := s.peers[id]
-		if p == nil || id == skip || p.active >= 3 || time.Now().Before(p.until) {
+		if p == nil || id == skip || p.active >= 3 {
 			continue
 		}
-		if best == nil || p.active < best.active || p.active == best.active && p.latency < best.latency {
-			best, name = p, id
+		session, live := sessionOf(id)
+		if !live {
+			continue
+		}
+		if session != p.session {
+			*p = stats{session: session, active: p.active}
+		}
+		if now.Before(p.until) {
+			continue
+		}
+		if !p.updated.IsZero() && now.Sub(p.updated) >= sampleLifetime {
+			p.clearEstimate()
+		}
+		if best == nil || p.active < best.active || p.active == best.active && p.prefer(best, size) {
+			best, chosen = p, reservation{id, session}
 		}
 	}
 	if best != nil {
 		best.active++
 	}
-	return name
+	return chosen
 }
 
-func (s *selector) release(id string, elapsed time.Duration, failed bool) {
+func (p *stats) prefer(other *stats, size int64) bool {
+	if size < minRateBlob {
+		return p.latency < other.latency
+	}
+	if p.samples < minRateSamples || other.samples < minRateSamples {
+		// Give idle, unsampled owners a chance to prove their throughput.
+		if p.samples != other.samples {
+			return p.samples < other.samples
+		}
+		return p.latency < other.latency
+	}
+	return p.latency.Seconds()+float64(size)/p.rate < other.latency.Seconds()+float64(size)/other.rate
+}
+
+func (s *selector) release(selected reservation, latency, read time.Duration, size int64, failed bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p := s.peers[id]
+	p := s.peers[selected.id]
 	p.active--
-	if failed {
-		p.until = time.Now().Add(30 * time.Second)
-	}
-	if elapsed <= 0 {
+	if p.session != selected.session {
 		return
 	}
-	if p.latency == 0 {
-		p.latency = elapsed
-	} else {
-		p.latency = (3*p.latency + elapsed) / 4
+	now := time.Now()
+	if failed {
+		p.until = now.Add(cooldown)
+		p.clearEstimate()
+		return
+	}
+	if latency > 0 {
+		if p.latency == 0 {
+			p.latency = latency
+		} else {
+			p.latency += (latency - p.latency) / 4
+		}
+	}
+	if size >= minRateBlob && read > 0 {
+		if !p.updated.IsZero() && now.Sub(p.updated) >= sampleLifetime {
+			p.rate, p.samples = 0, 0
+		}
+		rate := float64(size) / read.Seconds()
+		if p.samples == 0 {
+			p.rate = rate
+		} else {
+			p.rate += (rate - p.rate) / 4
+		}
+		p.samples = min(p.samples+1, minRateSamples)
+		p.updated = now
 	}
 }
 
 // TryFetch tries at most two distinct owners. Only a verified CAS publication
 // is a hit. Authorization and registry fallback belong to the caller.
 func (n *Node) TryFetch(ctx context.Context, d digest.Digest, size int64) bool {
+	idx := n.cluster.Index()
 	var last string
 	for range 2 {
 		if ctx.Err() != nil {
 			return false
 		}
-		id := n.selector.reserve(n.cluster.Index().Owners(d), last)
-		if id == "" {
+		selected := n.selector.reserve(idx.Owners(d), last, size, idx.Session)
+		if selected.id == "" {
 			return false
 		}
-		last = id
+		last = selected.id
 		start := time.Now()
 		var first atomic.Int64
+		var read time.Duration
 		trace := &httptrace.ClientTrace{GotFirstResponseByte: func() { first.Store(time.Since(start).Nanoseconds()) }}
-		err := n.Fetch(httptrace.WithClientTrace(ctx, trace), id, d, size)
+		err := n.fetchObserved(httptrace.WithClientTrace(ctx, trace), last, d, size, &read)
 		if err == nil {
-			n.selector.release(id, time.Duration(first.Load()), false)
+			n.selector.release(selected, time.Duration(first.Load()), read, size, false)
 			return true
 		}
-		if errors.Is(err, cas.ErrQuota) {
-			n.selector.release(id, 0, false)
+		quota := errors.Is(err, cas.ErrQuota)
+		missing := errors.Is(err, ErrMissing)
+		n.selector.release(selected, 0, 0, 0, !quota && !missing && ctx.Err() == nil)
+		if quota {
 			return false
 		}
-		n.selector.release(id, 0, ctx.Err() == nil && !errors.Is(err, ErrMissing))
-		if errors.Is(err, ErrMissing) {
-			n.cluster.Index().Miss(id, d)
+		if missing {
+			idx.Miss(last, selected.session, d)
 		}
 	}
 	return false

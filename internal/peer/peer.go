@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/opencontainers/go-digest"
@@ -38,15 +39,16 @@ type Cluster interface {
 }
 
 type Node struct {
-	Metrics   *metrics.Metrics
-	selector  selector
-	cluster   Cluster
-	store     *cas.Store
-	clients   map[string]*http.Client
-	addresses map[string]string
-	server    *http.Server
-	listener  net.Listener
-	pages     pages
+	Metrics                   *metrics.Metrics
+	selector                  selector
+	cluster                   Cluster
+	store                     *cas.Store
+	clients                   map[string]*http.Client
+	addresses                 map[string]string
+	server                    *http.Server
+	listener                  net.Listener
+	pages                     pages
+	syncConflicts, syncErrors atomic.Uint64
 }
 
 func New(id string, c Config, cluster Cluster, store *cas.Store) (*Node, error) {
@@ -173,6 +175,9 @@ func (n *Node) get(ctx context.Context, id, path string) (*http.Response, error)
 	}
 	if resp.StatusCode != 200 || resp.ProtoMajor != 2 {
 		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusConflict {
+			return nil, errInventoryConflict
+		}
 		if resp.StatusCode == 404 {
 			return nil, ErrMissing
 		}
@@ -183,9 +188,16 @@ func (n *Node) get(ctx context.Context, id, path string) (*http.Response, error)
 
 // Fetch uses the same atomic SHA-256 verification as registry downloads.
 func (n *Node) Fetch(ctx context.Context, id string, d digest.Digest, size int64) error {
-	return n.Metrics.Attempt(metrics.Peer, cas.ErrIntegrity, func(wrap func(io.Reader) io.Reader) error { return n.fetch(ctx, id, d, size, wrap) })
+	return n.fetchObserved(ctx, id, d, size, nil)
 }
-func (n *Node) fetch(ctx context.Context, id string, d digest.Digest, size int64, wrap func(io.Reader) io.Reader) error {
+
+func (n *Node) fetchObserved(ctx context.Context, id string, d digest.Digest, size int64, read *time.Duration) error {
+	return n.Metrics.Attempt(metrics.Peer, cas.ErrIntegrity, func(wrap func(io.Reader) io.Reader) error {
+		return n.fetch(ctx, id, d, size, wrap, read)
+	})
+}
+
+func (n *Node) fetch(ctx context.Context, id string, d digest.Digest, size int64, wrap func(io.Reader) io.Reader, read *time.Duration) error {
 	if d.Validate() != nil || d.Algorithm() != digest.SHA256 {
 		return cas.ErrIntegrity
 	}
@@ -201,16 +213,24 @@ func (n *Node) fetch(ctx context.Context, id string, d digest.Digest, size int64
 	}
 	timer := time.AfterFunc(15*time.Second, cancel)
 	defer timer.Stop()
-	return n.store.Put(ctx, d, size, progressReader{wrap(resp.Body), timer})
+	return n.store.Put(ctx, d, size, progressReader{wrap(resp.Body), timer, read})
 }
 
 type progressReader struct {
 	body  io.Reader
 	timer *time.Timer
+	read  *time.Duration
 }
 
 func (r progressReader) Read(p []byte) (int, error) {
+	var start time.Time
+	if r.read != nil {
+		start = time.Now()
+	}
 	n, err := r.body.Read(p)
+	if r.read != nil {
+		*r.read += time.Since(start)
+	}
 	if n > 0 {
 		r.timer.Reset(15 * time.Second)
 	}
@@ -234,7 +254,10 @@ func (n *Node) Inventory(ctx context.Context, id string) (discovery.Snapshot, er
 		if offset == 0 {
 			s = discovery.Snapshot{Node: id, Session: page.Session, Sequence: page.Sequence, Blobs: make(map[digest.Digest]int64)}
 		}
-		if page.Node != id || page.Session != s.Session || page.Sequence != s.Sequence || len(page.Items) > pageSize {
+		if offset > 0 && (page.Session != s.Session || page.Sequence != s.Sequence) {
+			return s, errInventoryConflict
+		}
+		if page.Node != id || len(page.Items) > pageSize {
 			return s, errors.New("inconsistent inventory")
 		}
 		for _, item := range page.Items {

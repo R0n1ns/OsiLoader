@@ -135,6 +135,7 @@ func runProxy(ctx context.Context, admin net.Listener, c config.Config, log *slo
 			return e
 		}
 		node.Metrics = m
+		node.RegisterInventoryMetrics()
 		handler.Peers = node
 		served := make(chan error, 1)
 		synced := make(chan struct{})

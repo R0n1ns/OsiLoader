@@ -7,6 +7,7 @@ import (
 	"errors"
 	"maps"
 	"sync"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 	"osiServ/internal/domain"
@@ -31,6 +32,7 @@ type Event struct {
 
 type remote struct {
 	session string
+	synced  time.Time
 	floor   uint64
 	high    uint64
 	latest  map[digest.Digest]uint64
@@ -97,6 +99,31 @@ func (i *Index) Apply(e Event) bool {
 
 func (i *Index) Events() uint64 { i.mu.RLock(); defer i.mu.RUnlock(); return i.events }
 
+func (i *Index) Session(id string) (string, bool) {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	if p := i.peers[id]; p != nil {
+		return p.session, true
+	}
+	return "", false
+}
+
+// InventoryHealth measures age only for snapshots of the current membership sessions.
+func (i *Index) InventoryHealth(now time.Time) (time.Duration, int) {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	var oldest time.Duration
+	missing := 0
+	for _, p := range i.peers {
+		if p.synced.IsZero() {
+			missing++
+		} else {
+			oldest = max(oldest, now.Sub(p.synced))
+		}
+	}
+	return oldest, missing
+}
+
 func (i *Index) Owners(d digest.Digest) []string {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
@@ -110,11 +137,12 @@ func (i *Index) Owners(d digest.Digest) []string {
 }
 
 // Miss suppresses stale hints until a newer announcement or snapshot.
-func (i *Index) Miss(id string, d digest.Digest) {
+func (i *Index) Miss(id, session string, d digest.Digest) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if p := i.peers[id]; p != nil {
+	if p := i.peers[id]; p != nil && p.session == session {
 		delete(p.blobs, d)
+		i.request(id)
 	}
 }
 
@@ -155,6 +183,7 @@ func (i *Index) Sync(ctx context.Context, node string, src Source) error {
 		}
 	}
 	p.blobs = blobs
+	p.synced = time.Now()
 	p.floor = snap.Sequence
 	p.high = max(p.high, snap.Sequence)
 	return nil

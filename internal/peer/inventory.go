@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"strconv"
@@ -14,6 +15,9 @@ import (
 )
 
 const pageSize = 512
+const inventoryWorkers = 3
+
+var errInventoryConflict = errors.New("inventory snapshot changed")
 
 type entry struct {
 	Digest digest.Digest
@@ -63,30 +67,92 @@ func (n *Node) serveInventory(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(result)
 }
 
-// Sync retries missed announcements and late joins without blocking gossip.
+// RegisterInventoryMetrics exposes bounded aggregates for active membership sessions.
+func (n *Node) RegisterInventoryMetrics() {
+	index := n.cluster.Index()
+	n.Metrics.Counter("inventory_conflicts_total", "Inventory page conflicts.", func() float64 { return float64(n.syncConflicts.Load()) })
+	n.Metrics.Counter("inventory_sync_errors_total", "Inventory reconciliations that failed.", func() float64 { return float64(n.syncErrors.Load()) })
+	n.Metrics.Gauge("inventory_oldest_age_seconds", "Age of the oldest accepted snapshot in the active membership.", func() float64 {
+		age, _ := index.InventoryHealth(time.Now())
+		return age.Seconds()
+	})
+	n.Metrics.Gauge("inventory_missing_snapshots", "Active peers without a snapshot in their current session.", func() float64 {
+		_, missing := index.InventoryHealth(time.Now())
+		return float64(missing)
+	})
+}
+
+func (n *Node) syncInventory(ctx context.Context, id string) {
+	child, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	index := n.cluster.Index()
+	for attempt := range 2 {
+		err := index.Sync(child, id, n)
+		if errors.Is(err, errInventoryConflict) {
+			n.syncConflicts.Add(1)
+			if attempt == 0 && child.Err() == nil {
+				continue
+			}
+		}
+		if err != nil && ctx.Err() == nil {
+			n.syncErrors.Add(1)
+		}
+		return
+	}
+}
+
+// Sync bounds work across peers. A join or gap during an active sync queues
+// one follow-up, while periodic ticks skip active work.
 func (n *Node) Sync(ctx context.Context, interval time.Duration) {
+	index := n.cluster.Index()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	syncOne := func(id string) {
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	finished := make(chan string, inventoryWorkers)
+	running := make(map[string]bool)
+	queued := make(map[string]bool)
+	var pending []string
+	enqueue := func(id string, event bool) {
 		if n.clients[id] == nil {
 			return
 		}
-		child, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		_ = n.cluster.Index().Sync(child, id, n)
+		if _, active := running[id]; active {
+			if event {
+				running[id] = true
+			}
+			return
+		}
+		if !queued[id] {
+			pending = append(pending, id)
+			queued[id] = true
+		}
 	}
-	for {
+	for ctx.Err() == nil {
+		for len(running) < inventoryWorkers && len(pending) > 0 {
+			id := pending[0]
+			pending = pending[1:]
+			delete(queued, id)
+			if _, live := index.Session(id); !live {
+				continue
+			}
+			running[id] = false
+			workers.Go(func() { n.syncInventory(ctx, id); finished <- id })
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case id := <-n.cluster.Index().Changes():
-			syncOne(id)
+		case id := <-finished:
+			dirty := running[id]
+			delete(running, id)
+			if dirty {
+				enqueue(id, false)
+			}
+		case id := <-index.Changes():
+			enqueue(id, true)
 		case <-ticker.C:
 			for id := range n.cluster.Members() {
-				if ctx.Err() != nil {
-					return
-				}
-				syncOne(id)
+				enqueue(id, false)
 			}
 		}
 	}

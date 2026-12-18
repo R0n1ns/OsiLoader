@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 )
@@ -87,5 +88,48 @@ func BenchmarkSnapshot(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestInventoryAgeAndMissBelongToMembershipSession(t *testing.T) {
+	idx := New()
+	const node = "owner"
+	idx.Join(node, "first")
+	<-idx.Changes()
+	d := digest.FromString("initial")
+	snap := Snapshot{Node: node, Session: "first", Sequence: 1, Blobs: map[digest.Digest]int64{d: 1}}
+	if err := idx.Sync(t.Context(), node, fixture{snap, nil}); err != nil {
+		t.Fatal(err)
+	}
+	if age, missing := idx.InventoryHealth(time.Now().Add(time.Second)); age < time.Second || missing != 0 {
+		t.Fatal(age, missing)
+	}
+	idx.Miss(node, "first", d)
+	if len(idx.Owners(d)) != 0 {
+		t.Fatal("404 kept owner hint")
+	}
+	select {
+	case got := <-idx.Changes():
+		if got != node {
+			t.Fatal(got)
+		}
+	default:
+		t.Fatal("missing immediate reconciliation after 404")
+	}
+	snap.Sequence++
+	delete(snap.Blobs, d)
+	if err := idx.Sync(t.Context(), node, fixture{snap, nil}); err != nil || len(idx.Owners(d)) != 0 {
+		t.Fatal(err, idx.Owners(d))
+	}
+	idx.Join(node, "second")
+	if session, ok := idx.Session(node); !ok || session != "second" {
+		t.Fatal(session, ok)
+	}
+	if age, missing := idx.InventoryHealth(time.Now()); age != 0 || missing != 1 {
+		t.Fatal(age, missing)
+	}
+	idx.Leave(node)
+	if _, ok := idx.Session(node); ok {
+		t.Fatal("departed session retained")
 	}
 }
