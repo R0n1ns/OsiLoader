@@ -1,14 +1,50 @@
 # osiServ
 
-Распределённый кеш OCI-образов на Go 1.27. Цель проекта — ускорить повторный pull на соседнем узле без повторного скачивания слоёв из registry.
+Распределённый кеш OCI-образов для Docker и Podman. Клиент указывает адрес узла и псевдоним registry в имени образа. Узлы обмениваются сведениями о слоях через gossip и передают содержимое по mTLS. При первом обращении к слою прокси проверяет SHA-256 перед публикацией в кеше.
 
-Запуск административного сервера из корня проекта через `go run ./cmd/osiserv -config configs/config.example.yaml`. Проверьте `http://127.0.0.1:9090/healthz` и `http://127.0.0.1:9090/readyz`. Для остановки нажмите Ctrl+C. На этапе 01 готовность относится только к административному серверу.
+[Технический отчёт и графики](docs/report.md) · [Запись терминала](docs/demo.cast) · [Архитектура](docs/architecture.md)
 
-Для `make verify` нужны Go 1.27, компилятор C для race detector и golangci-lint v2.14.0, собранный Go 1.27. Путь к линтеру можно задать переменной GOLANGCI_LINT.
+## Запуск трёх узлов
 
-- [Задание](docs/task.txt)
-- [Устройство узла](docs/architecture.md) и [решения](docs/decisions/0001-design.md)
-- [План](docs/development-plan.md) и [текущее состояние](docs/progress.md)
+На выделенном Linux-хосте подготовьте [зависимости стенда](docs/compose.md). Для сборки нужен Go 1.27.5. Из корня репозитория выполните
+
+```sh
+make cluster-up UPSTREAM_BPS=1048576
+make cluster-check
+```
+
+Первая команда собирает образ osiserv:lab и ограничивает скорость чтения из registry до 1 МиБ/с на запрос. Вторая публикует тестовый образ и проверяет сервисы. Порты узлов 15001–15003 доступны на 127.0.0.1. Секреты и CA находятся в .work/cluster. Используйте отдельные клиентские хранилища и не публикуйте этот каталог.
+
+## Docker
+
+Запустите выделенный клиентский dockerd с переменной окружения SSL_CERT_FILE, указывающей на абсолютный путь к .work/cluster/ca.crt. Направьте DOCKER_HOST на его сокет. Для локальной авторизации используйте временный каталог конфигурации.
+
+```sh
+export DOCKER_CONFIG="$(mktemp -d)"
+host=127.0.0.1:15001
+docker login -u tester --password-stdin "$host" < .work/cluster/tester.password
+docker pull "$host/hub/team/demo:v1"
+docker logout "$host"
+```
+
+## Podman
+
+Во втором клиентском хранилище обратитесь к тому же репозиторию через соседний узел. Параметр cert-dir указывает на каталог доверенного CA.
+
+```sh
+host=127.0.0.1:15002
+ca="$(mktemp -d)"
+cp .work/cluster/ca.crt "$ca/"
+podman login --cert-dir "$ca" -u tester --password-stdin "$host" < .work/cluster/tester.password
+podman pull --cert-dir "$ca" "$host/hub/team/demo:v1"
+podman logout "$host"
+curl -fsS http://127.0.0.1:19002/metrics | grep '^osiserv_received_bytes_total'
+```
+
+Сравните приращение счётчиков peer и registry до и после pull. Для проверки приватного registry замените hub на corp. Слой может уже присутствовать после проверки стенда. Для измерения с пустым кешем используйте [сценарий отчёта](docs/report.md). Верните Docker CLI к демону стенда и выполните `make cluster-down`. Тома сохраняются.
+
+## Настройка и разработка
+
+- [Настройка TLS, ACL, registry и gossip](docs/configuration.md) и [пример прокси](configs/proxy.example.yaml)
 - [Проверки](docs/testing.md) и [правила разработки](AGENTS.md)
-
-Для одноузлового прокси [подготовьте сертификаты, пароли и ACL](docs/configuration.md), адаптируйте `configs/proxy.example.yaml` и запустите `go run ./cmd/osiserv -config configs/proxy.example.yaml`. После настройки доверия к CA войдите через `docker login localhost:5000` и скачайте `docker pull localhost:5000/corp/team/app:v1`. Для Podman используется тот же адрес.
+- [Задание](docs/task.txt), [план](docs/development-plan.md), [решения](docs/decisions/0001-design.md) и [журнал](docs/progress.md)
