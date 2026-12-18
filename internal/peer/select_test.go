@@ -107,7 +107,7 @@ func TestSelectorExpiresMeasurementsAndResetsSession(t *testing.T) {
 	if lease.session != "new" || p.samples != 0 || p.rate != 0 || p.active != 2 {
 		t.Fatalf("old session state carried forward: %+v", p)
 	}
-	s.release(reservation{"peer", "old"}, time.Millisecond, time.Millisecond, minRateBlob, true)
+	s.release(reservation{id: "peer", session: "old"}, time.Millisecond, time.Millisecond, minRateBlob, true)
 	if p.active != 1 || !p.until.IsZero() {
 		t.Fatalf("old transfer penalized new session: %+v", p)
 	}

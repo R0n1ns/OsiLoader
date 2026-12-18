@@ -246,6 +246,9 @@ func (h Handler) fetch(ctx context.Context, repo domain.Repository, d digest.Dig
 	if h.Peers != nil && h.Peers.TryFetch(ctx, d, size) {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	for attempt := 0; ; attempt++ {
 		err := h.Metrics.Attempt(metrics.Registry, cas.ErrIntegrity, func(wrap func(io.Reader) io.Reader) error {
 			resp, err := h.Source.Blob(ctx, repo, d, false)

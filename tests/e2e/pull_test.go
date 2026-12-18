@@ -37,29 +37,51 @@ import (
 )
 
 func image(t *testing.T, data []byte) (map[string][]byte, []byte) {
+	return groupedImage(t, [][][]byte{{data}})
+}
+
+func groupedImage(t *testing.T, groups [][][]byte) (map[string][]byte, []byte) {
 	t.Helper()
-	var layer, packed bytes.Buffer
-	tw := tar.NewWriter(&layer)
-	if err := tw.WriteHeader(&tar.Header{Name: "hello", Mode: 0755, Size: int64(len(data))}); err != nil {
-		t.Fatal(err)
+	objects := make(map[string][]byte)
+	var diffIDs, layers, history []string
+	file := 0
+	for _, group := range groups {
+		var layer, packed bytes.Buffer
+		tw := tar.NewWriter(&layer)
+		for _, data := range group {
+			name, mode := fmt.Sprintf("payload-%d", file), int64(0644)
+			if file == 0 {
+				name, mode = "hello", 0755
+			}
+			if err := tw.WriteHeader(&tar.Header{Name: name, Mode: mode, Size: int64(len(data))}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tw.Write(data); err != nil {
+				t.Fatal(err)
+			}
+			file++
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		gz := gzip.NewWriter(&packed)
+		if _, err := gz.Write(layer.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		diffIDs = append(diffIDs, strconv.Quote(digest.FromBytes(layer.Bytes()).String()))
+		blob := digest.FromBytes(packed.Bytes()).String()
+		objects[blob] = packed.Bytes()
+		layers = append(layers, fmt.Sprintf(`{"mediaType":"application/vnd.docker.image.rootfs.diff.tar.gzip","size":%d,"digest":%q}`, packed.Len(), blob))
+		history = append(history, `{"created_by":"osiServ test"}`)
 	}
-	if _, err := tw.Write(data); err != nil {
-		t.Fatal(err)
-	}
-	if err := tw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	gz := gzip.NewWriter(&packed)
-	if _, err := gz.Write(layer.Bytes()); err != nil {
-		t.Fatal(err)
-	}
-	if err := gz.Close(); err != nil {
-		t.Fatal(err)
-	}
-	cfg := []byte(fmt.Sprintf(`{"architecture":"%s","os":"linux","config":{"Cmd":["/hello"]},"rootfs":{"type":"layers","diff_ids":["%s"]},"history":[{"created_by":"osiServ test"}]}`, runtime.GOARCH, digest.FromBytes(layer.Bytes())))
-	conf, blob := digest.FromBytes(cfg).String(), digest.FromBytes(packed.Bytes()).String()
-	manifest := fmt.Sprintf(`{"schemaVersion":2,"mediaType":"%s","config":{"mediaType":"application/vnd.docker.container.image.v1+json","size":%d,"digest":"%s"},"layers":[{"mediaType":"application/vnd.docker.image.rootfs.diff.tar.gzip","size":%d,"digest":"%s"}]}`, domain.DockerManifest, len(cfg), conf, packed.Len(), blob)
-	return map[string][]byte{conf: cfg, blob: packed.Bytes()}, []byte(manifest)
+	cfg := []byte(fmt.Sprintf(`{"architecture":%q,"os":"linux","config":{"Cmd":["/hello"]},"rootfs":{"type":"layers","diff_ids":[%s]},"history":[%s]}`, runtime.GOARCH, strings.Join(diffIDs, ","), strings.Join(history, ",")))
+	conf := digest.FromBytes(cfg).String()
+	objects[conf] = cfg
+	manifest := fmt.Sprintf(`{"schemaVersion":2,"mediaType":%q,"config":{"mediaType":"application/vnd.docker.container.image.v1+json","size":%d,"digest":%q},"layers":[%s]}`, domain.DockerManifest, len(cfg), conf, strings.Join(layers, ","))
+	return objects, []byte(manifest)
 }
 
 func TestEnginePull(t *testing.T) {
@@ -72,6 +94,15 @@ func TestEnginePull(t *testing.T) {
 		t.Fatal(err)
 	}
 	objects, manifest := image(t, binary)
+	parallel := make(map[string]*parallelFixture)
+	if os.Getenv("OSISERV_PEER_CERTS") != "" {
+		for _, layers := range []int{1, 4} {
+			for _, owners := range []int{1, 2} {
+				name := fmt.Sprintf("layers-%d-%d", layers, owners)
+				parallel[name] = newParallelFixture(t, binary, layers, owners)
+			}
+		}
+	}
 	var gets, transferred atomic.Int64
 	fixture := func(private bool) *httptest.Server {
 		return httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -83,6 +114,13 @@ func TestEnginePull(t *testing.T) {
 			}
 			if !private && ok {
 				t.Error("unexpected public credentials")
+			}
+			parts := strings.Split(r.URL.Path, "/")
+			if len(parts) > 3 {
+				if asset := parallel[parts[3]]; asset != nil {
+					asset.serve(w, r)
+					return
+				}
 			}
 			if strings.Contains(r.URL.Path, "/manifests/") {
 				w.Header().Set("Content-Type", domain.DockerManifest)
@@ -307,6 +345,10 @@ func TestEnginePull(t *testing.T) {
 			t.Fatal("missing metrics", expected)
 		}
 	}
+	if len(parallel) > 0 {
+		checkParallelPulls(t, ctx, nodes, parallel, run, engine)
+	}
+
 	stopAll()
 	isolated := nodes[0]
 	isolated.Peer = nil

@@ -14,10 +14,11 @@ import (
 )
 
 const (
-	minRateBlob    = 64 << 10
-	minRateSamples = 2
-	sampleLifetime = 2 * time.Minute
-	cooldown       = 30 * time.Second
+	maxPeerTransfers = 3
+	minRateBlob      = 64 << 10
+	minRateSamples   = 2
+	sampleLifetime   = 2 * time.Minute
+	cooldown         = 30 * time.Second
 )
 
 type stats struct {
@@ -30,11 +31,15 @@ type stats struct {
 }
 
 type selector struct {
-	mu    sync.Mutex
-	peers map[string]*stats
+	mu       sync.Mutex
+	peers    map[string]*stats
+	capacity chan struct{}
 }
 
-type reservation struct{ id, session string }
+type reservation struct {
+	id, session string
+	wait        <-chan struct{}
+}
 
 func (p *stats) clearEstimate() {
 	p.latency, p.rate, p.samples, p.updated = 0, 0, 0, time.Time{}
@@ -45,11 +50,12 @@ func (s *selector) reserve(candidates []string, skip string, size int64, session
 	defer s.mu.Unlock()
 	var best *stats
 	var chosen reservation
+	saturated := false
 	now := time.Now()
 	rand.Shuffle(len(candidates), func(i, j int) { candidates[i], candidates[j] = candidates[j], candidates[i] })
 	for _, id := range candidates {
 		p := s.peers[id]
-		if p == nil || id == skip || p.active >= 3 {
+		if p == nil || id == skip {
 			continue
 		}
 		session, live := sessionOf(id)
@@ -62,15 +68,24 @@ func (s *selector) reserve(candidates []string, skip string, size int64, session
 		if now.Before(p.until) {
 			continue
 		}
+		if p.active >= maxPeerTransfers {
+			saturated = true
+			continue
+		}
 		if !p.updated.IsZero() && now.Sub(p.updated) >= sampleLifetime {
 			p.clearEstimate()
 		}
 		if best == nil || p.active < best.active || p.active == best.active && p.prefer(best, size) {
-			best, chosen = p, reservation{id, session}
+			best, chosen = p, reservation{id: id, session: session}
 		}
 	}
 	if best != nil {
 		best.active++
+	} else if saturated {
+		if s.capacity == nil {
+			s.capacity = make(chan struct{})
+		}
+		chosen.wait = s.capacity
 	}
 	return chosen
 }
@@ -94,6 +109,10 @@ func (s *selector) release(selected reservation, latency, read time.Duration, si
 	defer s.mu.Unlock()
 	p := s.peers[selected.id]
 	p.active--
+	if s.capacity != nil {
+		close(s.capacity)
+		s.capacity = nil
+	}
 	if p.session != selected.session {
 		return
 	}
@@ -125,16 +144,31 @@ func (s *selector) release(selected reservation, latency, read time.Duration, si
 	}
 }
 
+// waitForOwner holds no peer slot while waiting. The caller has already
+// been admitted to the global download manager for this digest.
+func (n *Node) waitForOwner(ctx context.Context, d digest.Digest, size int64, skip string) reservation {
+	index := n.cluster.Index()
+	for ctx.Err() == nil {
+		selected := n.selector.reserve(index.Owners(d), skip, size, index.Session)
+		if selected.wait == nil {
+			return selected
+		}
+		select {
+		case <-ctx.Done():
+			return reservation{}
+		case <-selected.wait:
+		}
+	}
+	return reservation{}
+}
+
 // TryFetch tries at most two distinct owners. Only a verified CAS publication
 // is a hit. Authorization and registry fallback belong to the caller.
 func (n *Node) TryFetch(ctx context.Context, d digest.Digest, size int64) bool {
 	idx := n.cluster.Index()
 	var last string
 	for range 2 {
-		if ctx.Err() != nil {
-			return false
-		}
-		selected := n.selector.reserve(idx.Owners(d), last, size, idx.Session)
+		selected := n.waitForOwner(ctx, d, size, last)
 		if selected.id == "" {
 			return false
 		}

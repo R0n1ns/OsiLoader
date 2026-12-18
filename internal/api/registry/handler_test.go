@@ -2,6 +2,7 @@ package registry
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -361,5 +362,25 @@ func TestDisconnectedReaderReleasesBlob(t *testing.T) {
 	}
 	if err := store.Delete(d); err != nil {
 		t.Fatalf("file still held after disconnect: %v", err)
+	}
+}
+
+type peerSlotCancellation struct{ cancel context.CancelFunc }
+
+func (p peerSlotCancellation) TryFetch(context.Context, digest.Digest, int64) bool {
+	p.cancel()
+	return false
+}
+
+func TestCanceledPeerWaitDoesNotStartRegistryDownload(t *testing.T) {
+	_, _, store := registryFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	source := &fake{data: "test"}
+	h := Handler{Store: store, Source: source, Peers: peerSlotCancellation{cancel}}
+	repo := domain.Repository{Alias: "corp", Path: "team/app"}
+	err := h.fetch(ctx, repo, digest.FromString(source.data), int64(len(source.data)))
+	if !errors.Is(err, context.Canceled) || source.gets != 0 {
+		t.Fatalf("canceled fetch returned %v with %d registry GETs", err, source.gets)
 	}
 }
