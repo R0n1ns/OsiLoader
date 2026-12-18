@@ -134,7 +134,24 @@ func (w *response) Write(b []byte) (int, error) {
 	w.n += int64(n)
 	return n, e
 }
+func (w *response) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// streamWriter bounds each blocked write while allowing long responses that progress.
+type streamWriter struct{ http.ResponseWriter }
+
+func (w streamWriter) Write(b []byte) (int, error) {
+	controller := http.NewResponseController(w.ResponseWriter)
+	err := controller.SetWriteDeadline(time.Now().Add(30 * time.Second))
+	if err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return 0, err
+	}
+	return w.ResponseWriter.Write(b)
+}
+
 func (m *Metrics) Send(w http.ResponseWriter, r *http.Request, f io.ReadSeeker, toPeer bool) {
+	controller := http.NewResponseController(w)
+	defer func() { _ = controller.SetWriteDeadline(time.Time{}) }()
+	w = streamWriter{w}
 	if m == nil {
 		http.ServeContent(w, r, "", time.Time{}, f)
 		return

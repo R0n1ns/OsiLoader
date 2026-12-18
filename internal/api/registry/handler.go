@@ -51,6 +51,9 @@ func fail(w http.ResponseWriter, status int, code string) {
 
 func upstreamError(w http.ResponseWriter, err error, unknown string) {
 	switch {
+	case errors.Is(err, download.ErrBusy):
+		w.Header().Set("Retry-After", "1")
+		fail(w, http.StatusTooManyRequests, "TOOMANYREQUESTS")
 	case errors.Is(err, cas.ErrQuota):
 		fail(w, 507, "UNKNOWN")
 	case errors.Is(err, upstream.StatusError(404)):
@@ -212,7 +215,9 @@ func (h Handler) blob(w http.ResponseWriter, r *http.Request, user string, repo 
 	file, err := h.Store.Read(d)
 	h.Metrics.Lookup(err == nil)
 	if errors.Is(err, os.ErrNotExist) {
-		err = h.Downloads.Do(r.Context(), d, func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
+		defer cancel()
+		err = h.Downloads.DoFrom(ctx, d, repo.Alias+"/"+repo.Path, func(ctx context.Context) error {
 			return h.fetch(ctx, repo, d, size)
 		})
 		if err != nil {

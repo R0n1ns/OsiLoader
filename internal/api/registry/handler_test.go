@@ -55,17 +55,18 @@ func (f *fake) Blob(_ context.Context, repo domain.Repository, d digest.Digest, 
 	return &http.Response{StatusCode: 200, ContentLength: int64(len(f.data)), Body: io.NopCloser(strings.NewReader(b))}, nil
 }
 
-func TestRegistry(t *testing.T) {
+func registryFixture(t *testing.T) (*auth.Access, *metadata.Index, *cas.Store) {
+	t.Helper()
 	dir := t.TempDir()
 	users, acl := filepath.Join(dir, "users"), filepath.Join(dir, "acl")
 	hash, err := bcrypt.GenerateFromPassword([]byte("test"), bcrypt.MinCost)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = os.WriteFile(users, append([]byte("dev:"), hash...), 0600); err != nil {
+	if err = os.WriteFile(users, []byte(fmt.Sprintf("dev:%s\nlimited:%s\n", hash, hash)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err = os.WriteFile(acl, []byte("users: {dev: {pull: ['corp/team/*']}}"), 0600); err != nil {
+	if err = os.WriteFile(acl, []byte("users: {dev: {pull: ['corp/team/*', 'backup/team/*']}}"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	a, err := auth.Load(users, acl)
@@ -76,15 +77,21 @@ func TestRegistry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
+	t.Cleanup(func() {
 		if err := idx.Close(); err != nil {
 			t.Error(err)
 		}
-	}()
+	})
 	store, err := cas.Open(dir, idx)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return a, idx, store
+}
+
+func TestRegistry(t *testing.T) {
+	a, idx, store := registryFixture(t)
+	var err error
 	src := &fake{data: "abcdef"}
 	d := digest.FromString(src.data)
 	manager := download.New(2)
@@ -235,4 +242,124 @@ func (s *countingSource) Blob(_ context.Context, _ domain.Repository, _ digest.D
 		data = s.data
 	}
 	return &http.Response{StatusCode: 200, ContentLength: int64(len(s.data)), Body: io.NopCloser(strings.NewReader(data))}, nil
+}
+
+type failoverSource struct {
+	fake
+	started, release chan struct{}
+	backupGets       atomic.Int32
+}
+
+func (s *failoverSource) Blob(ctx context.Context, repo domain.Repository, d digest.Digest, head bool) (*http.Response, error) {
+	if head {
+		return s.fake.Blob(ctx, repo, d, true)
+	}
+	if repo.Alias == "corp" {
+		close(s.started)
+		select {
+		case <-s.release:
+			return nil, upstream.StatusError(404)
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	s.backupGets.Add(1)
+	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(s.data))}, nil
+}
+
+func TestDownloadAdmissionAndAliasFailover(t *testing.T) {
+	a, idx, store := registryFixture(t)
+	if err := idx.ConfigureProofs(map[string]string{"corp": "primary", "backup": "secondary"}); err != nil {
+		t.Fatal(err)
+	}
+	src := &failoverSource{fake: fake{data: "shared"}, started: make(chan struct{}), release: make(chan struct{})}
+	manager := download.NewWithLimits(2, 3, 25)
+	defer manager.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	h := Handler{Access: a, Store: store, Proofs: idx, Downloads: manager, Source: src}
+	pull := func(alias, user string, d digest.Digest) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", "https://localhost/v2/"+alias+"/team/app/blobs/"+d.String(), nil).WithContext(ctx)
+		r.SetBasicAuth(user, "test")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	d := digest.FromString(src.data)
+	primary, backup := make(chan *httptest.ResponseRecorder, 1), make(chan *httptest.ResponseRecorder, 1)
+	go func() { primary <- pull("corp", "dev", d) }()
+	select {
+	case <-src.started:
+	case w := <-primary:
+		t.Fatalf("primary completed early: %d %s", w.Code, w.Body)
+	case <-ctx.Done():
+		t.Fatal("primary did not start")
+	}
+	wait := func(ok func() bool) {
+		t.Helper()
+		for !ok() {
+			if ctx.Err() != nil {
+				t.Fatal(ctx.Err())
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	go func() { backup <- pull("backup", "dev", d) }()
+	wait(func() bool { return manager.Waiting() == 1 })
+	if w := pull("backup", "limited", d); w.Code != 403 {
+		t.Fatalf("unauthorized response %d", w.Code)
+	}
+	close(src.release)
+	if w := <-primary; w.Code != 404 {
+		t.Fatalf("primary status %d", w.Code)
+	}
+	if w := <-backup; w.Code != 200 || w.Body.String() != src.data || src.backupGets.Load() != 1 {
+		t.Fatalf("backup response %d body %q, GET count %d", w.Code, w.Body.String(), src.backupGets.Load())
+	}
+	// Keep both slots and three queued keys occupied after the shared pull.
+	var clients sync.WaitGroup
+	blocker := func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+	for i := range 5 {
+		clients.Go(func() { _ = manager.Do(ctx, digest.FromString(fmt.Sprint(i)), blocker) })
+	}
+	wait(func() bool { return manager.Active() == 2 && manager.Queued() == 3 })
+	if w := pull("backup", "dev", digest.FromString("overflow")); w.Code != 429 || w.Header().Get("Retry-After") != "1" {
+		t.Fatalf("overflow returned %d with headers %v", w.Code, w.Header())
+	}
+	cancel()
+	clients.Wait()
+}
+
+type disconnectedWriter struct {
+	*httptest.ResponseRecorder
+	attempted bool
+	deadline  time.Time
+}
+
+func (w *disconnectedWriter) SetWriteDeadline(deadline time.Time) error {
+	w.deadline = deadline
+	return nil
+}
+func (w *disconnectedWriter) Write([]byte) (int, error) {
+	w.attempted = !w.deadline.IsZero()
+	return 0, io.ErrClosedPipe
+}
+func TestDisconnectedReaderReleasesBlob(t *testing.T) {
+	a, _, store := registryFixture(t)
+	src := &fake{data: "download"}
+	d := digest.FromString(src.data)
+	if err := store.Put(t.Context(), d, int64(len(src.data)), strings.NewReader(src.data)); err != nil {
+		t.Fatal(err)
+	}
+	h := Handler{Access: a, Source: src, Store: store}
+	r := httptest.NewRequest("GET", "https://localhost/v2/corp/team/app/blobs/"+d.String(), nil)
+	r.SetBasicAuth("dev", "test")
+	w := &disconnectedWriter{ResponseRecorder: httptest.NewRecorder()}
+	h.ServeHTTP(w, r)
+	if !w.attempted || !w.deadline.IsZero() {
+		t.Fatal("response write deadline was not applied and cleared")
+	}
+	if err := store.Delete(d); err != nil {
+		t.Fatalf("file still held after disconnect: %v", err)
+	}
 }

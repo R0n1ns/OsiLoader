@@ -22,15 +22,17 @@ type Registry struct {
 }
 
 type Proxy struct {
-	QuotaBytes    int64               `yaml:"quota_bytes"`
-	MaxConcurrent int                 `yaml:"max_concurrent"`
-	Listen        string              `yaml:"listen"`
-	CertFile      string              `yaml:"cert_file"`
-	KeyFile       string              `yaml:"key_file"`
-	UsersFile     string              `yaml:"users_file"`
-	ACLFile       string              `yaml:"acl_file"`
-	Storage       string              `yaml:"storage"`
-	Registries    map[string]Registry `yaml:"registries"`
+	QuotaBytes     int64               `yaml:"quota_bytes"`
+	MaxQueued      int                 `yaml:"max_queued"`
+	MaxSubscribers int                 `yaml:"max_subscribers"`
+	MaxConcurrent  int                 `yaml:"max_concurrent"`
+	Listen         string              `yaml:"listen"`
+	CertFile       string              `yaml:"cert_file"`
+	KeyFile        string              `yaml:"key_file"`
+	UsersFile      string              `yaml:"users_file"`
+	ACLFile        string              `yaml:"acl_file"`
+	Storage        string              `yaml:"storage"`
+	Registries     map[string]Registry `yaml:"registries"`
 }
 
 type Config struct {
@@ -72,7 +74,7 @@ func Load(path string) (Config, error) {
 		return c, fmt.Errorf("peer requires proxy and gossip")
 	}
 	if p := c.Proxy; p != nil {
-		if p.MaxConcurrent < 0 || p.QuotaBytes < 0 {
+		if p.MaxConcurrent < 0 || p.MaxQueued < 0 || p.MaxSubscribers < 0 || p.QuotaBytes < 0 {
 			return c, fmt.Errorf("negative proxy limit")
 		}
 		addr, err := netip.ParseAddrPort(p.Listen)

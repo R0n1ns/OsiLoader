@@ -24,7 +24,7 @@ func waitFor(t *testing.T, ok func() bool) {
 }
 
 func TestCoalesce(t *testing.T) {
-	for _, n := range []int{1, 10, 50, 100} {
+	for _, n := range []int{1, 10, 25, 50, 100} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
 			m := New(2)
 			defer m.Close()
@@ -121,5 +121,30 @@ func TestFailedTransferIsNotCached(t *testing.T) {
 	}
 	if err := m.Do(t.Context(), d, func(context.Context) error { return nil }); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSubscriberLimit(t *testing.T) {
+	m := NewWithLimits(1, 1, 1)
+	defer m.Close()
+	started := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		result <- m.Do(t.Context(), "shared", func(ctx context.Context) error {
+			close(started)
+			<-ctx.Done()
+			return ctx.Err()
+		})
+	}()
+	<-started
+	if err := m.Do(t.Context(), "shared", nil); !errors.Is(err, ErrBusy) {
+		t.Fatal(err)
+	}
+	m.Close()
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if m.Active() != 0 || m.Queued() != 0 || m.Waiting() != 0 {
+		t.Fatal("manager did not drain")
 	}
 }

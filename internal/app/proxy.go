@@ -89,7 +89,7 @@ func runProxy(ctx context.Context, admin net.Listener, c config.Config, log *slo
 	if err != nil {
 		return err
 	}
-	downloads := download.New(p.MaxConcurrent)
+	downloads := download.NewWithLimits(p.MaxConcurrent, p.MaxQueued, p.MaxSubscribers)
 	defer downloads.Close()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -115,6 +115,7 @@ func runProxy(ctx context.Context, admin net.Listener, c config.Config, log *slo
 	m.Counter("evictions_total", "Layers evicted under quota pressure.", func() float64 { _, n, _ := store.Stats(); return float64(n) })
 	m.Counter("scrub_errors_total", "Corrupt layers detected by scheduled scans.", func() float64 { _, _, n := store.Stats(); return float64(n) })
 	m.Gauge("active_downloads", "Occupied transfer slots.", func() float64 { return float64(downloads.Active()) })
+	m.Gauge("queued_downloads", "Unique downloads waiting for a slot.", func() float64 { return float64(downloads.Queued()) })
 	m.Gauge("waiting_requests", "Queued and coalesced requests.", func() float64 { return float64(downloads.Waiting()) })
 	m.Gauge("members", "Nodes including self.", func() float64 {
 		if cluster == nil {
