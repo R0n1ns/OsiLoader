@@ -40,6 +40,8 @@ docker run --rm --network none --tmpfs /cas-test:size=1m -e OSISERV_TEST_TMPFS=1
 
 Для Docker registry mirror пройдите [проверку на выделенном демоне](docker-mirror.md). Фиксируйте версию Docker и тип хранилища, digest, результаты холодного pull по тегу и повторного pull по digest, байты в журнале osiServ и дельту счётчика registry. Проверьте прямой pull при остановленном зеркале, запрет приватных имён и возврат исходной конфигурации.
 
+Для containerd и Kubernetes выполните `python3 scripts/kubernetes_lab.py` на выделенном kind-кластере по [инструкции](kubernetes.md). Сценарий проверяет CRI, запуск Pod по digest, источник байтов, ACL, TLS, аварийное отключение worker и пересоздание кеша с прежним томом. Для регрессий конфигурации также запустите `python3 -m unittest discover -s scripts -p 'test_*.py'`.
+
 ## Сравнение загрузок
 
 Один Linux-хост, Docker Compose, отдельные тома узлов. Отдельные тестовые Docker daemon и Podman root/runroot. Не очищать рабочие кеши пользователя. Для каждого повтора начинать с чистого хранилища движка. Зафиксировать версии, CPU, RAM, диск, TLS, digest, сжатые размеры, профиль сети и порядок запусков.

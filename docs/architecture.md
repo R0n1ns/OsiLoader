@@ -45,6 +45,8 @@ cmd/osiserv запускает internal/app. Здесь собираются з�
 
 Опциональный Docker Hub mirror обслуживает выделенный HTTPS-порт. Имя library/alpine отображается в hub/library/alpine внутри прокси. Допуск определяется точным списком публичных образов Docker Official Images и свежим ответом Docker Hub на анонимный запрос. Зеркало использует собственный клиент upstream, общий CAS и менеджер загрузок. [Настройка и ограничения](docker-mirror.md)
 
+В Kubernetes kubelet загружает образ через containerd CRI по HTTPS-адресу прокси на loopback рабочего узла. Имя сохраняет alias и digest. Локальные учётные данные поступают через imagePullSecrets, а доверенный CA находится в namespace registry контейнерного рантайма. Каждый worker хранит свой CAS в томе, привязанном к узлу. [Развёртывание и приёмка](kubernetes.md)
+
 Тег разрешается заново через upstream. При недоступности вернуть ошибку. Неизменяемые объекты по digest разрешены из проверенного кеша. Сохранять исходные байты, Accept и тип манифеста. Поддержать OCI Manifest и [Image Index](https://github.com/opencontainers/image-spec/blob/main/image-index.md), Docker Schema 2 и Manifest List. Платформу выбирает движок.
 
 ## Доверие

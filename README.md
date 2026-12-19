@@ -2,6 +2,8 @@
 
 Распределённый кеш OCI-образов для Docker и Podman. Клиент указывает адрес узла и псевдоним registry в имени образа. Docker также может использовать [зеркало публичных образов Docker Hub](docs/docker-mirror.md) для pull без префикса. Узлы обмениваются сведениями о слоях через gossip и передают содержимое по mTLS. При первом обращении к слою прокси проверяет SHA-256 перед публикацией в кеше.
 
+В [Kubernetes с containerd](docs/kubernetes.md) kubelet загружает образ по digest через HTTPS-прокси на рабочем узле с авторизацией из imagePullSecrets.
+
 Разработка ведётся по спецификации (SDD). [Инструкции для агента](AGENTS.md) связывают требования [задания](docs/task.txt), [архитектуру](docs/architecture.md), критерии [плана](docs/development-plan.md) и результаты [проверок](docs/progress.md) с отдельным коммитом каждого этапа.
 
 [Технический отчёт и графики](docs/report.md) · [Запись терминала](docs/demo.cast) · [Архитектура](docs/architecture.md)

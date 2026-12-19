@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import platform
 import ssl
 import subprocess
 import sys
@@ -24,7 +25,7 @@ def digest(body):
     return "sha256:" + hashlib.sha256(body).hexdigest()
 
 
-def fixture(binary):
+def fixture(binary, architecture=None):
     layer = io.BytesIO()
     with tarfile.open(fileobj=layer, mode="w") as archive:
         info = tarfile.TarInfo("hello")
@@ -35,7 +36,13 @@ def fixture(binary):
     packed = gzip.compress(raw, mtime=0)
     config = json.dumps(
         {
-            "architecture": {"x86_64": "amd64", "aarch64": "arm64"}[os.uname().machine],
+            "architecture": architecture
+            or {
+                "x86_64": "amd64",
+                "amd64": "amd64",
+                "aarch64": "arm64",
+                "arm64": "arm64",
+            }[platform.machine().lower()],
             "os": "linux",
             "config": {"Cmd": ["/hello"]},
             "rootfs": {"type": "layers", "diff_ids": [digest(raw)]},
@@ -66,8 +73,10 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def request(url, user=None, method="GET", body=None, expected=200, *, timeout=30):
-    ctx = ssl.create_default_context(cafile=str(LAB / "ca.crt"))
+def request(
+    url, user=None, method="GET", body=None, expected=200, *, timeout=30, lab=LAB
+):
+    ctx = ssl.create_default_context(cafile=str(lab / "ca.crt"))
     client = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         NoRedirect,
@@ -81,7 +90,7 @@ def request(url, user=None, method="GET", body=None, expected=200, *, timeout=30
     if hasattr(body, "fileno"):
         headers["Content-Length"] = str(os.fstat(body.fileno()).st_size - body.tell())
     if user:
-        secret = (LAB / (user + ".password")).read_text()
+        secret = (lab / (user + ".password")).read_text()
         headers["Authorization"] = (
             "Basic " + base64.b64encode((user + ":" + secret).encode()).decode()
         )
@@ -98,10 +107,16 @@ def request(url, user=None, method="GET", body=None, expected=200, *, timeout=30
         return response.read(), response.headers
 
 
-def seed(base, objects, manifest, *, timeout=30):
+def seed(base, objects, manifest, *, timeout=30, lab=LAB):
     for key, body in objects.items():
         _, headers = request(
-            base + "/blobs/uploads/", "writer", "POST", b"", 202, timeout=timeout
+            base + "/blobs/uploads/",
+            "writer",
+            "POST",
+            b"",
+            202,
+            timeout=timeout,
+            lab=lab,
         )
         location = urllib.parse.urljoin(base + "/", headers["Location"])
         if urllib.parse.urlsplit(location)[:2] != urllib.parse.urlsplit(base)[:2]:
@@ -114,8 +129,11 @@ def seed(base, objects, manifest, *, timeout=30):
             body,
             201,
             timeout=timeout,
+            lab=lab,
         )
-    request(base + "/manifests/v1", "writer", "PUT", manifest, 201, timeout=timeout)
+    request(
+        base + "/manifests/v1", "writer", "PUT", manifest, 201, timeout=timeout, lab=lab
+    )
 
 
 def engines(host, alias, expected):
