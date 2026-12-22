@@ -192,3 +192,7 @@ LRU переведён в память с пакетным сохранение�
 Пройдены `make verify test-cluster test-integration GOLANGCI_LINT=.work/golangci-lint.exe` с GOFLAGS=-p=1, Black, четыре теста test_kubernetes_lab на Python 3.12 и 15 тестов test_cluster, test_matrix, test_soak_cluster в Ubuntu. При одновременном импорте образов первый race-прогон превысил 15-секундный дедлайн failed_owner. После разгрузки стенда два повтора `go test -race -count=2 -run TestIndependentLayersOverlapAndRetryMissingWork ./internal/peer` прошли с исходным лимитом, затем прошёл полный набор. Покрытие Registry API 92,3%, app 82,8%, auth 95,2%, gossip 91,8%, peer 93,9%, CAS 92,0%.
 
 Для сдачи проверены загрузка пяти образов через docker load, Compose с девятью сервисами на чистых томах и шесть комбинаций узла и registry через scripts/check_cluster.py. Проверены Markdown, локальные ссылки и Git diff. [Отчёт](report.md) разделяет замеры Docker и проверку отказа в Kubernetes. Для видео использована запись demo.cast этапа 19. Новых сравнительных замеров Docker и Podman на этом этапе не проводилось. Следующий шаг — этап 27, панель наблюдения.
+
+### Подтверждение завершения проекта
+
+В README добавлена ссылка на [сертификат VK Education](vk-education-certificate.pdf). Проверены Markdown, локальные ссылки, Git diff и совпадение SHA-256 копии с оригиналом. Код приложения не менялся.
