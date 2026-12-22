@@ -196,3 +196,5 @@ LRU переведён в память с пакетным сохранение�
 ### Подтверждение завершения проекта
 
 В README добавлена ссылка на [сертификат VK Education](vk-education-certificate.pdf). Проверены Markdown, локальные ссылки, Git diff и совпадение SHA-256 копии с оригиналом. Код приложения не менялся.
+
+В README добавлено кликабельное превью сертификата с переходом к PDF. Оригинал опубликован в [GitHub Releases](https://github.com/R0n1ns/OsiLoader/releases/download/submission-stage-26/vk-education-certificate.pdf). Скачанный файл побайтово совпал с оригиналом. Проверены PNG, разметка ссылки и Git diff.
